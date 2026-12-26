@@ -218,13 +218,14 @@ static const char kSpacing[] = "            ";
  * Assumes the existence of "const u2* pc" and (for threaded operation)
  * "u2 inst".
  */
-# define H(_op)             &&op_##_op
+# define H(_op)             ((int32_t)((const char *)&&op_##_op - (const char *)&&op_DISPATCH_ANCHOR))
+# define DISPATCH_OP(_op)   goto *((const char *)&&op_DISPATCH_ANCHOR + handlerTable[(_op) ^ (NMMP_DISPATCH_IDX_MASK)])
 # define HANDLE_OPCODE(_op) op_##_op:
 #if defined(NMMP_TEST_DECODE_WIPE)
 # define FINISH(_offset) {                                                  \
         ADJUST_PC(_offset);                                                 \
         inst = FETCH(0);                                                    \
-        goto *handlerTable[INST_INST(inst)];                                \
+        DISPATCH_OP(INST_INST(inst));                                       \
     }
 # define FINISH_INVOKE(_offset, _retCh) {                                   \
         ADJUST_PC(_offset);                                                 \
@@ -234,14 +235,14 @@ static const char kSpacing[] = "            ";
             wrapper->DeleteLocalRef(env, retval.l);                         \
             retval.l = NULL;                                                \
         }                                                                   \
-        goto *handlerTable[INST_INST(inst)];                                \
+        DISPATCH_OP(INST_INST(inst));                                       \
     }
 #else
 # define FINISH(_offset) {                                                  \
         const int64_t nextPc = int64_t(pc) + int64_t(_offset);              \
         if (!reader.fetchAt(nextPc, &inst)) goto readerFailed;              \
         pc = uint32_t(nextPc);                                              \
-        goto *handlerTable[INST_INST(inst)];                                \
+        DISPATCH_OP(INST_INST(inst));                                       \
     }
 # define FINISH_INVOKE(_offset, _retCh) {                                   \
         const int64_t nextPc = int64_t(pc) + int64_t(_offset);              \
@@ -252,11 +253,11 @@ static const char kSpacing[] = "            ";
             wrapper->DeleteLocalRef(env, retval.l);                         \
             retval.l = NULL;                                                \
         }                                                                   \
-        goto *handlerTable[INST_INST(inst)];                                \
+        DISPATCH_OP(INST_INST(inst));                                       \
     }
 #endif
 # define FINISH_BKPT(_opcode) {                                             \
-        goto *handlerTable[_opcode];                                        \
+        DISPATCH_OP(_opcode);                                               \
     }
 
 #define OP_END
@@ -275,6 +276,12 @@ static const char kSpacing[] = "            ";
         methodCallRange = _methodCallRange;                                 \
         goto _target;                                                       \
     } while(false)
+
+#define NMMP_NO_FOLD(_tag)                                                  \
+    do {                                                                    \
+        uint32_t _nmmpTag = (_tag);                                         \
+        __asm__ volatile("" : "+r"(_nmmpTag));                              \
+    } while (false)
 
 
 #define GOTO_bail() goto bail;
@@ -775,112 +782,13 @@ FINISH(2);
  * Dalvik instruction space and making it less likely that handler code will
  * already be in the CPU i-cache.)
  */
-#define HANDLE_IGET_X(_opcode, _opname, _setreg, _regsize)                  \
-    HANDLE_OPCODE(_opcode /*vA, vB, field@CCCC*/)                           \
+#define HANDLE_FIELD_ALIAS(_opcode, _target, _tag)                          \
+    HANDLE_OPCODE(_opcode)                                                  \
     {                                                                       \
-        const vmField *ifield;                                              \
-        jobject obj;                                                        \
-        vdst = INST_A(inst);                                                \
-        vsrc1 = INST_B(inst);   /* object ptr */                            \
-        ref = FETCH(1);         /* field ref */                             \
-        ILOGV("|iget%s v%d,v%d,field@0x%04x", (_opname), vdst, vsrc1, ref); \
-        obj = GET_REGISTER_AS_OBJECT(vsrc1);                                \
-        if (obj == NULL) {                                                  \
-            dvmThrowNullPointerException(env, NULL);                        \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ifield = dvmResolver->dvmResolveField(env, ref, false);             \
-        if (ifield == NULL) {                                               \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        _setreg;                                                            \
-        if (wrapper->ExceptionCheck(env)) {                                 \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ILOGV("+ IGET '%d'=0x%08llx", ifield->classIdx,                     \
-              (u8) GET_REGISTER##_regsize(vdst));                           \
+        NMMP_NO_FOLD(_tag);                                                 \
+        goto _target;                                                       \
     }                                                                       \
-    FINISH(2);
-
-
-#define HANDLE_IPUT_X(_opcode, _opname, _setfield, _regsize)                \
-    HANDLE_OPCODE(_opcode /*vA, vB, field@CCCC*/)                           \
-    {                                                                       \
-        const vmField *ifield;                                              \
-        jobject obj;                                                        \
-        vdst = INST_A(inst);                                                \
-        vsrc1 = INST_B(inst);   /* object ptr */                            \
-        ref = FETCH(1);         /* field ref */                             \
-        ILOGV("|iput%s v%d,v%d,field@0x%04x", (_opname), vdst, vsrc1, ref); \
-        obj = GET_REGISTER_AS_OBJECT(vsrc1);                                \
-        if (obj == NULL) {                                                  \
-            dvmThrowNullPointerException(env, NULL);                        \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ifield = dvmResolver->dvmResolveField(env, ref, false);             \
-        if (ifield == NULL) {                                               \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        _setfield;                                                          \
-        if (wrapper->ExceptionCheck(env)) {                                 \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ILOGV("+ IPUT '%d'=0x%08llx", ifield->classIdx,                     \
-              (u8) GET_REGISTER##_regsize(vdst));                           \
-    }                                                                       \
-    FINISH(2);
-
-
-#define HANDLE_SGET_X(_opcode, _opname, _setreg, _regsize)                  \
-    HANDLE_OPCODE(_opcode /*vAA, field@BBBB*/)                              \
-    {                                                                       \
-        const vmField *sfield;                                              \
-        vdst = INST_AA(inst);                                               \
-        ref = FETCH(1);         /* field ref */                             \
-        ILOGV("|sget%s v%d,sfield@0x%04x", (_opname), vdst, ref);           \
-        sfield = dvmResolver->dvmResolveField(env, ref, true);              \
-        if (sfield == NULL) {                                               \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ScopedLocalRef<jclass> clazz(env,                                   \
-                dvmResolver->dvmResolveClass(env, sfield->classIdx));       \
-        if (clazz.get() == NULL) {                                          \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        _setreg;                                                            \
-        if (wrapper->ExceptionCheck(env)) {                                 \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ILOGV("+ SGET '%d'=0x%08llx",                                       \
-              sfield->classIdx, (u8) GET_REGISTER##_regsize(vdst));         \
-    }                                                                       \
-    FINISH(2);
-
-
-#define HANDLE_SPUT_X(_opcode, _opname, _setfield, _regsize)                \
-    HANDLE_OPCODE(_opcode /*vAA, field@BBBB*/)                              \
-    {                                                                       \
-        const vmField *sfield;                                              \
-        vdst = INST_AA(inst);                                               \
-        ref = FETCH(1);         /* field ref */                             \
-        ILOGV("|sput%s v%d,sfield@0x%04x", (_opname), vdst, ref);           \
-        sfield = dvmResolver->dvmResolveField(env, ref, true);              \
-        if (sfield == NULL) {                                               \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ScopedLocalRef<jclass> clazz(env,                                   \
-                dvmResolver->dvmResolveClass(env, sfield->classIdx));       \
-        if (clazz.get() == NULL) {                                          \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        _setfield;                                                          \
-        if (wrapper->ExceptionCheck(env)) {                                 \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
-        ILOGV("+ SPUT '%d'=0x%08llx",                                       \
-              sfield->classIdx, (u8) GET_REGISTER##_regsize(vdst));         \
-    }                                                                       \
-    FINISH(2);
+    OP_END
 
 #define NEW_ARRAY(_typeCh, _type, _len)                                     \
     switch (_typeCh) {                                                      \
@@ -1159,7 +1067,7 @@ jvalue vmInterpret(
 ) {
     if (code->reader) return vmInterpretReader(env, code, dvmResolver, code->reader);
     if (code->insnsSize > UINT32_MAX / 2) {
-        dvmThrowInternalError(env, "Invalid VM code size"); return {};
+        dvmThrowInternalError(env, NULL); return {};
     }
     VmReader reader(reinterpret_cast<const uint8_t *>(code->insns),
                     code->insnsSize * 2, code->triesHandlers, code->triesByteSize);
@@ -1186,8 +1094,6 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
 #endif
     u2 &inst = decoded.inst;     // current instruction
 
-    const JNIWrapper *wrapper = getJNIWrapper();
-
     /* instruction decoding */
     u4 &ref = decoded.ref;       // 16 or 32-bit quantity fetched directly
     u2 &vsrc1 = decoded.vsrc1, &vsrc2 = decoded.vsrc2, &vdst = decoded.vdst;
@@ -1196,13 +1102,18 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
     bool &methodCallRange = decoded.methodCallRange;
     const vmMethod *methodToCall;
 
+    const JNIWrapper *wrapper = getJNIWrapper(env);
+    if (wrapper == NULL) {
+        dvmThrowInternalError(env, NULL);
+        goto decodedExit;
+    }
+
 
     /* static computed goto table */
     DEFINE_GOTO_TABLE(handlerTable);
 
 
     FINISH(0);                  /* fetch and execute first instruction */
-
 
     /* File: c/OP_NOP.cpp */
     HANDLE_OPCODE(OP_NOP)
@@ -1288,7 +1199,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
             jobject newRef = srcObj != NULL ? wrapper->NewLocalRef(env, srcObj) : NULL;
             if (srcObj != NULL && newRef == NULL) {
                 if (!wrapper->ExceptionCheck(env)) {
-                    dvmThrowInternalError(env, "NewLocalRef failed");
+                    dvmThrowInternalError(env, NULL);
                 }
                 GOTO_exceptionThrown();
             }
@@ -1312,7 +1223,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
             jobject newRef = srcObj != NULL ? wrapper->NewLocalRef(env, srcObj) : NULL;
             if (srcObj != NULL && newRef == NULL) {
                 if (!wrapper->ExceptionCheck(env)) {
-                    dvmThrowInternalError(env, "NewLocalRef failed");
+                    dvmThrowInternalError(env, NULL);
                 }
                 GOTO_exceptionThrown();
             }
@@ -1336,7 +1247,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
             jobject newRef = srcObj != NULL ? wrapper->NewLocalRef(env, srcObj) : NULL;
             if (srcObj != NULL && newRef == NULL) {
                 if (!wrapper->ExceptionCheck(env)) {
-                    dvmThrowInternalError(env, "NewLocalRef failed");
+                    dvmThrowInternalError(env, NULL);
                 }
                 GOTO_exceptionThrown();
             }
@@ -1754,7 +1665,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
         }
         if (type[0] != '[') {
             if (dvmResolver->dvmReleaseTypeUtf) dvmResolver->dvmReleaseTypeUtf(type);
-            dvmThrowInternalError(env, "bad array type");
+            dvmThrowInternalError(env, NULL);
             GOTO_exceptionThrown();
         }
 
@@ -2080,7 +1991,7 @@ HANDLE_OP_AGET(OP_AGET, "", {
     }
     u4 *arrData = (u4 *) wrapper->GetPrimitiveArrayCritical(env, arrayObj, NULL);
     if (arrData == NULL) {
-        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Array pin failed");
+        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
         GOTO_exceptionThrown();
     }
     u4 val = arrData[idx];
@@ -2100,7 +2011,7 @@ HANDLE_OP_AGET(OP_AGET_WIDE, "-wide", {
     }
     u8 *arrData = (u8 *) wrapper->GetPrimitiveArrayCritical(env, arrayObj, NULL);
     if (arrData == NULL) {
-        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Array pin failed");
+        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
         GOTO_exceptionThrown();
     }
     u8 val = arrData[idx];
@@ -2184,7 +2095,7 @@ HANDLE_OP_APUT(OP_APUT, "", {
     }
     u4 *arrData = (u4 *) wrapper->GetPrimitiveArrayCritical(env, arrayObj, NULL);
     if (arrData == NULL) {
-        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Array pin failed");
+        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
         GOTO_exceptionThrown();
     }
     arrData[idx] = GET_REGISTER(vdst);
@@ -2202,7 +2113,7 @@ HANDLE_OP_APUT(OP_APUT_WIDE, "-wide", {
     }
     u8 *arrData = (u8 *) wrapper->GetPrimitiveArrayCritical(env, arrayObj, NULL);
     if (arrData == NULL) {
-        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Array pin failed");
+        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
         GOTO_exceptionThrown();
     }
     arrData[idx] = GET_REGISTER_WIDE(vdst);
@@ -2211,6 +2122,7 @@ HANDLE_OP_APUT(OP_APUT_WIDE, "-wide", {
     OP_END
 
 /* File: c/OP_APUT_OBJECT.cpp */
+    op_DISPATCH_ANCHOR:
     HANDLE_OPCODE(OP_APUT_OBJECT /*vAA, vBB, vCC*/)
     {
         jobjectArray arrayObj;
@@ -2264,259 +2176,72 @@ HANDLE_OP_APUT(OP_APUT_SHORT, "-short", {
 })
     OP_END
 
-/* File: c/OP_IGET.cpp */
-HANDLE_IGET_X(OP_IGET, "", {
-    if (ifield->type == 'I') {
-        jint i = wrapper->GetIntField(env, obj, ifield->fieldId);
-        SET_REGISTER(vdst, i);
-    } else {
-        jfloat f = wrapper->GetFloatField(env, obj, ifield->fieldId);
-        SET_REGISTER_FLOAT(vdst, f);
-    }
-},)
-    OP_END
+/* Descriptor-driven polymorphic field access aliases (7-way alias per group,
+   distinct non-foldable entry tags + 4 independent group handlers). */
+HANDLE_FIELD_ALIAS(OP_IGET, igetAccess, 0x52u)
+HANDLE_FIELD_ALIAS(OP_IGET_WIDE, igetAccess, 0x53u)
+HANDLE_FIELD_ALIAS(OP_IGET_OBJECT, igetAccess, 0x54u)
+HANDLE_FIELD_ALIAS(OP_IGET_BOOLEAN, igetAccess, 0x55u)
+HANDLE_FIELD_ALIAS(OP_IGET_BYTE, igetAccess, 0x56u)
+HANDLE_FIELD_ALIAS(OP_IGET_CHAR, igetAccess, 0x57u)
+HANDLE_FIELD_ALIAS(OP_IGET_SHORT, igetAccess, 0x58u)
 
-/* File: c/OP_IGET_WIDE.cpp */
-HANDLE_IGET_X(OP_IGET_WIDE, "-wide", {
-    if (ifield->type == 'J') {
-        jlong j = wrapper->GetLongField(env, obj, ifield->fieldId);
-        SET_REGISTER_WIDE(vdst, j);
-    } else {
-        jdouble d = wrapper->GetDoubleField(env, obj, ifield->fieldId);
-        SET_REGISTER_DOUBLE(vdst, d);
-    }
-}, _WIDE)
-    OP_END
+HANDLE_FIELD_ALIAS(OP_IPUT, iputAccess, 0x59u)
+HANDLE_FIELD_ALIAS(OP_IPUT_WIDE, iputAccess, 0x5au)
+HANDLE_FIELD_ALIAS(OP_IPUT_OBJECT, iputAccess, 0x5bu)
+HANDLE_FIELD_ALIAS(OP_IPUT_BOOLEAN, iputAccess, 0x5cu)
+HANDLE_FIELD_ALIAS(OP_IPUT_BYTE, iputAccess, 0x5du)
+HANDLE_FIELD_ALIAS(OP_IPUT_CHAR, iputAccess, 0x5eu)
+HANDLE_FIELD_ALIAS(OP_IPUT_SHORT, iputAccess, 0x5fu)
 
-/* File: c/OP_IGET_OBJECT.cpp */
-HANDLE_IGET_X(OP_IGET_OBJECT, "-object", {
-    //必须保证先获得field,不然寄存器vdst和vsrc1相同时,宏替换导致obj先失效,然后又使用了失效的obj从而导致错误
-    jobject objectField = wrapper->GetObjectField(env, obj, ifield->fieldId);
-    SET_REGISTER_AS_OBJECT(vdst, objectField);
-}, _AS_OBJECT)
-    OP_END
+HANDLE_FIELD_ALIAS(OP_SGET, sgetAccess, 0x60u)
+HANDLE_FIELD_ALIAS(OP_SGET_WIDE, sgetAccess, 0x61u)
+HANDLE_FIELD_ALIAS(OP_SGET_OBJECT, sgetAccess, 0x62u)
+HANDLE_FIELD_ALIAS(OP_SGET_BOOLEAN, sgetAccess, 0x63u)
+HANDLE_FIELD_ALIAS(OP_SGET_BYTE, sgetAccess, 0x64u)
+HANDLE_FIELD_ALIAS(OP_SGET_CHAR, sgetAccess, 0x65u)
+HANDLE_FIELD_ALIAS(OP_SGET_SHORT, sgetAccess, 0x66u)
 
-/* File: c/OP_IGET_BOOLEAN.cpp */
-HANDLE_IGET_X(OP_IGET_BOOLEAN, "", {
-    jboolean b = wrapper->GetBooleanField(env, obj, ifield->fieldId);
-    SET_REGISTER(vdst, b);
-},)
-    OP_END
-
-/* File: c/OP_IGET_BYTE.cpp */
-HANDLE_IGET_X(OP_IGET_BYTE, "", {
-    jbyte b = wrapper->GetByteField(env, obj, ifield->fieldId);
-    SET_REGISTER(vdst, b);
-},)
-    OP_END
-
-/* File: c/OP_IGET_CHAR.cpp */
-HANDLE_IGET_X(OP_IGET_CHAR, "", {
-    jchar c = wrapper->GetCharField(env, obj, ifield->fieldId);
-    SET_REGISTER(vdst, c);
-},)
-    OP_END
-
-/* File: c/OP_IGET_SHORT.cpp */
-HANDLE_IGET_X(OP_IGET_SHORT, "", {
-    jshort s = wrapper->GetShortField(env, obj, ifield->fieldId);
-    SET_REGISTER(vdst, s);
-},)
-    OP_END
-
-/* File: c/OP_IPUT.cpp */
-HANDLE_IPUT_X(OP_IPUT, "", {
-    switch (ifield->type) {
-        case 'I':
-            wrapper->SetIntField(env, obj, ifield->fieldId, GET_REGISTER(vdst));
-            break;
-        case 'F':
-            wrapper->SetFloatField(env, obj, ifield->fieldId, GET_REGISTER_FLOAT(vdst));
-            break;
-    }
-},)
-    OP_END
-
-/* File: c/OP_IPUT_WIDE.cpp */
-HANDLE_IPUT_X(OP_IPUT_WIDE, "-wide", {
-    switch (ifield->type) {
-        case 'J':
-            wrapper->SetLongField(env, obj, ifield->fieldId, (jlong) GET_REGISTER_WIDE(vdst));
-            break;
-        case 'D':
-            wrapper->SetDoubleField(env, obj, ifield->fieldId, GET_REGISTER_DOUBLE(vdst));
-            break;
-    }
-}, _WIDE)
-    OP_END
-
-/* File: c/OP_IPUT_OBJECT.cpp */
-HANDLE_IPUT_X(OP_IPUT_OBJECT, "-object", {
-    wrapper->SetObjectField(env, obj, ifield->fieldId, GET_REGISTER_AS_OBJECT(vdst));
-}, _AS_OBJECT)
-    OP_END
-
-/* File: c/OP_IPUT_BOOLEAN.cpp */
-HANDLE_IPUT_X(OP_IPUT_BOOLEAN, "", {
-    wrapper->SetBooleanField(env, obj, ifield->fieldId, static_cast<jboolean>(GET_REGISTER(vdst) & 1u));
-},)
-    OP_END
-
-/* File: c/OP_IPUT_BYTE.cpp */
-HANDLE_IPUT_X(OP_IPUT_BYTE, "", {
-    wrapper->SetByteField(env, obj, ifield->fieldId, GET_REGISTER(vdst));
-},)
-    OP_END
-
-/* File: c/OP_IPUT_CHAR.cpp */
-HANDLE_IPUT_X(OP_IPUT_CHAR, "", {
-    wrapper->SetCharField(env, obj, ifield->fieldId, GET_REGISTER(vdst));
-},)
-    OP_END
-
-/* File: c/OP_IPUT_SHORT.cpp */
-HANDLE_IPUT_X(OP_IPUT_SHORT, "", {
-    wrapper->SetShortField(env, obj, ifield->fieldId, GET_REGISTER(vdst));
-},)
-    OP_END
-
-/* File: c/OP_SGET.cpp */
-HANDLE_SGET_X(OP_SGET, "", {
-    if (sfield->type == 'I') {
-        SET_REGISTER(vdst, wrapper->GetStaticIntField(env, clazz.get(), sfield->fieldId));
-    } else {
-        SET_REGISTER_FLOAT(vdst, wrapper->GetStaticFloatField(env, clazz.get(), sfield->fieldId));
-    }
-},)
-    OP_END
-
-/* File: c/OP_SGET_WIDE.cpp */
-HANDLE_SGET_X(OP_SGET_WIDE, "-wide", {
-    if (sfield->type == 'J') {
-        SET_REGISTER_WIDE(vdst, wrapper->GetStaticLongField(env, clazz.get(), sfield->fieldId));
-    } else {
-        SET_REGISTER_DOUBLE(vdst, wrapper->GetStaticDoubleField(env, clazz.get(), sfield->fieldId));
-    }
-}, _WIDE)
-    OP_END
-
-/* File: c/OP_SGET_OBJECT.cpp */
-HANDLE_SGET_X(OP_SGET_OBJECT, "-object", {
-    SET_REGISTER_AS_OBJECT(vdst, wrapper->GetStaticObjectField(env, clazz.get(), sfield->fieldId));
-}, _AS_OBJECT)
-    OP_END
-
-/* File: c/OP_SGET_BOOLEAN.cpp */
-HANDLE_SGET_X(OP_SGET_BOOLEAN, "", {
-    SET_REGISTER(vdst, wrapper->GetStaticBooleanField(env, clazz.get(), sfield->fieldId));
-},)
-    OP_END
-
-/* File: c/OP_SGET_BYTE.cpp */
-HANDLE_SGET_X(OP_SGET_BYTE, "", {
-    SET_REGISTER(vdst, wrapper->GetStaticByteField(env, clazz.get(), sfield->fieldId));
-},)
-    OP_END
-
-/* File: c/OP_SGET_CHAR.cpp */
-HANDLE_SGET_X(OP_SGET_CHAR, "", {
-    SET_REGISTER(vdst, wrapper->GetStaticCharField(env, clazz.get(), sfield->fieldId));
-},)
-    OP_END
-
-/* File: c/OP_SGET_SHORT.cpp */
-HANDLE_SGET_X(OP_SGET_SHORT, "", {
-    SET_REGISTER(vdst, wrapper->GetStaticShortField(env, clazz.get(), sfield->fieldId));
-},)
-    OP_END
-
-/* File: c/OP_SPUT.cpp */
-HANDLE_SPUT_X(OP_SPUT, "", {
-    switch (sfield->type) {
-        case 'I':
-            wrapper->SetStaticIntField(env, clazz.get(), sfield->fieldId, GET_REGISTER(vdst));
-            break;
-        case 'F':
-            wrapper->SetStaticFloatField(env, clazz.get(), sfield->fieldId,
-                                         GET_REGISTER_FLOAT(vdst));
-            break;
-    }
-},)
-    OP_END
-
-
-/* File: c/OP_SPUT_WIDE.cpp */
-HANDLE_SPUT_X(OP_SPUT_WIDE, "-wide", {
-    switch (sfield->type) {
-        case 'J':
-            wrapper->SetStaticLongField(env, clazz.get(), sfield->fieldId, GET_REGISTER_WIDE(vdst));
-            break;
-        case 'D':
-            wrapper->SetStaticDoubleField(env, clazz.get(), sfield->fieldId,
-                                          GET_REGISTER_DOUBLE(vdst));
-            break;
-    }
-}, _WIDE)
-    OP_END
-
-/* File: c/OP_SPUT_OBJECT.cpp */
-HANDLE_SPUT_X(OP_SPUT_OBJECT, "-object", {
-    wrapper->SetStaticObjectField(env, clazz.get(), sfield->fieldId, GET_REGISTER_AS_OBJECT(vdst));
-}, _AS_OBJECT)
-    OP_END
-
-/* File: c/OP_SPUT_BOOLEAN.cpp */
-HANDLE_SPUT_X(OP_SPUT_BOOLEAN, "", {
-    wrapper->SetStaticBooleanField(env, clazz.get(), sfield->fieldId, static_cast<jboolean>(GET_REGISTER(vdst) & 1u));
-},)
-    OP_END
-
-/* File: c/OP_SPUT_BYTE.cpp */
-HANDLE_SPUT_X(OP_SPUT_BYTE, "", {
-    wrapper->SetStaticByteField(env, clazz.get(), sfield->fieldId, GET_REGISTER(vdst));
-},)
-    OP_END
-
-/* File: c/OP_SPUT_CHAR.cpp */
-HANDLE_SPUT_X(OP_SPUT_CHAR, "", {
-    wrapper->SetStaticCharField(env, clazz.get(), sfield->fieldId, GET_REGISTER(vdst));
-},)
-    OP_END
-
-/* File: c/OP_SPUT_SHORT.cpp */
-HANDLE_SPUT_X(OP_SPUT_SHORT, "", {
-    wrapper->SetStaticShortField(env, clazz.get(), sfield->fieldId, GET_REGISTER(vdst));
-
-},)
-    OP_END
+HANDLE_FIELD_ALIAS(OP_SPUT, sputAccess, 0x67u)
+HANDLE_FIELD_ALIAS(OP_SPUT_WIDE, sputAccess, 0x68u)
+HANDLE_FIELD_ALIAS(OP_SPUT_OBJECT, sputAccess, 0x69u)
+HANDLE_FIELD_ALIAS(OP_SPUT_BOOLEAN, sputAccess, 0x6au)
+HANDLE_FIELD_ALIAS(OP_SPUT_BYTE, sputAccess, 0x6bu)
+HANDLE_FIELD_ALIAS(OP_SPUT_CHAR, sputAccess, 0x6cu)
+HANDLE_FIELD_ALIAS(OP_SPUT_SHORT, sputAccess, 0x6du)
 
 /* File: c/OP_INVOKE_VIRTUAL.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_VIRTUAL /*vB, {vD, vE, vF, vG, vA}, meth@CCCC*/)
+    NMMP_NO_FOLD(0x6eu);
     GOTO_invoke(invokeVirtual, false);
     OP_END
 
 /* File: c/OP_INVOKE_SUPER.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_SUPER /*vB, {vD, vE, vF, vG, vA}, meth@CCCC*/)
+    NMMP_NO_FOLD(0x6fu);
     GOTO_invoke(invokeSuper, false);
     OP_END
 
 /* File: c/OP_INVOKE_DIRECT.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_DIRECT /*vB, {vD, vE, vF, vG, vA}, meth@CCCC*/)
+    NMMP_NO_FOLD(0x70u);
     GOTO_invoke(invokeDirect, false);
     OP_END
 
 /* File: c/OP_INVOKE_STATIC.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_STATIC /*vB, {vD, vE, vF, vG, vA}, meth@CCCC*/)
+    NMMP_NO_FOLD(0x71u);
     GOTO_invoke(invokeStatic, false);
     OP_END
 
 /* File: c/OP_INVOKE_INTERFACE.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_INTERFACE /*vB, {vD, vE, vF, vG, vA}, meth@CCCC*/)
+    NMMP_NO_FOLD(0x72u);
     GOTO_invoke(invokeInterface, false);
     OP_END
 
@@ -2528,30 +2253,35 @@ HANDLE_SPUT_X(OP_SPUT_SHORT, "", {
 /* File: c/OP_INVOKE_VIRTUAL_RANGE.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_VIRTUAL_RANGE /*{vCCCC..v(CCCC+AA-1)}, meth@BBBB*/)
+    NMMP_NO_FOLD(0x74u);
     GOTO_invoke(invokeVirtual, true);
     OP_END
 
 /* File: c/OP_INVOKE_SUPER_RANGE.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_SUPER_RANGE /*{vCCCC..v(CCCC+AA-1)}, meth@BBBB*/)
+    NMMP_NO_FOLD(0x75u);
     GOTO_invoke(invokeSuper, true);
     OP_END
 
 /* File: c/OP_INVOKE_DIRECT_RANGE.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_DIRECT_RANGE /*{vCCCC..v(CCCC+AA-1)}, meth@BBBB*/)
+    NMMP_NO_FOLD(0x76u);
     GOTO_invoke(invokeDirect, true);
     OP_END
 
 /* File: c/OP_INVOKE_STATIC_RANGE.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_STATIC_RANGE /*{vCCCC..v(CCCC+AA-1)}, meth@BBBB*/)
+    NMMP_NO_FOLD(0x77u);
     GOTO_invoke(invokeStatic, true);
     OP_END
 
 /* File: c/OP_INVOKE_INTERFACE_RANGE.cpp */
     HANDLE_OPCODE(
             OP_INVOKE_INTERFACE_RANGE /*{vCCCC..v(CCCC+AA-1)}, meth@BBBB*/)
+    NMMP_NO_FOLD(0x78u);
     GOTO_invoke(invokeInterface, true);
     OP_END
 
@@ -3166,7 +2896,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         }
         if (type[0] != '[') {
             if (dvmResolver->dvmReleaseTypeUtf) dvmResolver->dvmReleaseTypeUtf(type);
-            dvmThrowInternalError(env, "bad filled array type");
+            dvmThrowInternalError(env, NULL);
             GOTO_exceptionThrown();
         }
 
@@ -3185,7 +2915,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
                 && typeCh != 'S' && typeCh != 'I' && typeCh != 'F'
                 && typeCh != 'L' && typeCh != '[') {
             if (dvmResolver->dvmReleaseTypeUtf) dvmResolver->dvmReleaseTypeUtf(type);
-            dvmThrowInternalError(env, "bad filled array type");
+            dvmThrowInternalError(env, NULL);
             GOTO_exceptionThrown();
         }
         NEW_ARRAY(typeCh, type + 1, vsrc1);
@@ -3228,108 +2958,177 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
     GOTO_TARGET_END
 
 
+    GOTO_TARGET(igetAccess)
+    {
+        vdst = INST_A(inst);
+        vsrc1 = INST_B(inst);
+        ref = FETCH(1);
+        jobject obj = GET_REGISTER_AS_OBJECT(vsrc1);
+        if (obj == NULL) {
+            dvmThrowNullPointerException(env, NULL);
+            GOTO_exceptionThrown();
+        }
+        const vmField *field = dvmResolver->dvmResolveField(env, ref, false);
+        if (field == NULL) {
+            GOTO_exceptionThrown();
+        }
+        switch (field->type) {
+            case 'Z': SET_REGISTER(vdst, wrapper->GetBooleanField(env, obj, field->fieldId)); break;
+            case 'B': SET_REGISTER(vdst, wrapper->GetByteField(env, obj, field->fieldId)); break;
+            case 'C': SET_REGISTER(vdst, wrapper->GetCharField(env, obj, field->fieldId)); break;
+            case 'S': SET_REGISTER(vdst, wrapper->GetShortField(env, obj, field->fieldId)); break;
+            case 'I': SET_REGISTER(vdst, wrapper->GetIntField(env, obj, field->fieldId)); break;
+            case 'F': SET_REGISTER_FLOAT(vdst, wrapper->GetFloatField(env, obj, field->fieldId)); break;
+            case 'J': SET_REGISTER_WIDE(vdst, wrapper->GetLongField(env, obj, field->fieldId)); break;
+            case 'D': SET_REGISTER_DOUBLE(vdst, wrapper->GetDoubleField(env, obj, field->fieldId)); break;
+            case '[':
+            case 'L': {
+                jobject objectField = wrapper->GetObjectField(env, obj, field->fieldId);
+                SET_REGISTER_AS_OBJECT(vdst, objectField);
+                break;
+            }
+            default: goto readerFailed;
+        }
+        if (wrapper->ExceptionCheck(env)) {
+            GOTO_exceptionThrown();
+        }
+    }
+    FINISH(2);
+    GOTO_TARGET_END
+
+    GOTO_TARGET(iputAccess)
+    {
+        vdst = INST_A(inst);
+        vsrc1 = INST_B(inst);
+        ref = FETCH(1);
+        jobject obj = GET_REGISTER_AS_OBJECT(vsrc1);
+        if (obj == NULL) {
+            dvmThrowNullPointerException(env, NULL);
+            GOTO_exceptionThrown();
+        }
+        const vmField *field = dvmResolver->dvmResolveField(env, ref, false);
+        if (field == NULL) {
+            GOTO_exceptionThrown();
+        }
+        switch (field->type) {
+            case 'Z': wrapper->SetBooleanField(env, obj, field->fieldId, static_cast<jboolean>(GET_REGISTER(vdst) & 1u)); break;
+            case 'B': wrapper->SetByteField(env, obj, field->fieldId, static_cast<jbyte>(GET_REGISTER(vdst))); break;
+            case 'C': wrapper->SetCharField(env, obj, field->fieldId, static_cast<jchar>(GET_REGISTER(vdst))); break;
+            case 'S': wrapper->SetShortField(env, obj, field->fieldId, static_cast<jshort>(GET_REGISTER(vdst))); break;
+            case 'I': wrapper->SetIntField(env, obj, field->fieldId, GET_REGISTER(vdst)); break;
+            case 'F': wrapper->SetFloatField(env, obj, field->fieldId, GET_REGISTER_FLOAT(vdst)); break;
+            case 'J': wrapper->SetLongField(env, obj, field->fieldId, (jlong) GET_REGISTER_WIDE(vdst)); break;
+            case 'D': wrapper->SetDoubleField(env, obj, field->fieldId, GET_REGISTER_DOUBLE(vdst)); break;
+            case '[':
+            case 'L': wrapper->SetObjectField(env, obj, field->fieldId, GET_REGISTER_AS_OBJECT(vdst)); break;
+            default: goto readerFailed;
+        }
+        if (wrapper->ExceptionCheck(env)) {
+            GOTO_exceptionThrown();
+        }
+    }
+    FINISH(2);
+    GOTO_TARGET_END
+
+    GOTO_TARGET(sgetAccess)
+    {
+        vdst = INST_AA(inst);
+        ref = FETCH(1);
+        const vmField *field = dvmResolver->dvmResolveField(env, ref, true);
+        if (field == NULL) {
+            GOTO_exceptionThrown();
+        }
+        ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, field->classIdx));
+        if (clazz.get() == NULL) {
+            GOTO_exceptionThrown();
+        }
+        switch (field->type) {
+            case 'Z': SET_REGISTER(vdst, wrapper->GetStaticBooleanField(env, clazz.get(), field->fieldId)); break;
+            case 'B': SET_REGISTER(vdst, wrapper->GetStaticByteField(env, clazz.get(), field->fieldId)); break;
+            case 'C': SET_REGISTER(vdst, wrapper->GetStaticCharField(env, clazz.get(), field->fieldId)); break;
+            case 'S': SET_REGISTER(vdst, wrapper->GetStaticShortField(env, clazz.get(), field->fieldId)); break;
+            case 'I': SET_REGISTER(vdst, wrapper->GetStaticIntField(env, clazz.get(), field->fieldId)); break;
+            case 'F': SET_REGISTER_FLOAT(vdst, wrapper->GetStaticFloatField(env, clazz.get(), field->fieldId)); break;
+            case 'J': SET_REGISTER_WIDE(vdst, wrapper->GetStaticLongField(env, clazz.get(), field->fieldId)); break;
+            case 'D': SET_REGISTER_DOUBLE(vdst, wrapper->GetStaticDoubleField(env, clazz.get(), field->fieldId)); break;
+            case '[':
+            case 'L': SET_REGISTER_AS_OBJECT(vdst, wrapper->GetStaticObjectField(env, clazz.get(), field->fieldId)); break;
+            default: goto readerFailed;
+        }
+        if (wrapper->ExceptionCheck(env)) {
+            GOTO_exceptionThrown();
+        }
+    }
+    FINISH(2);
+    GOTO_TARGET_END
+
+    GOTO_TARGET(sputAccess)
+    {
+        vdst = INST_AA(inst);
+        ref = FETCH(1);
+        const vmField *field = dvmResolver->dvmResolveField(env, ref, true);
+        if (field == NULL) {
+            GOTO_exceptionThrown();
+        }
+        ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, field->classIdx));
+        if (clazz.get() == NULL) {
+            GOTO_exceptionThrown();
+        }
+        switch (field->type) {
+            case 'Z': wrapper->SetStaticBooleanField(env, clazz.get(), field->fieldId, static_cast<jboolean>(GET_REGISTER(vdst) & 1u)); break;
+            case 'B': wrapper->SetStaticByteField(env, clazz.get(), field->fieldId, static_cast<jbyte>(GET_REGISTER(vdst))); break;
+            case 'C': wrapper->SetStaticCharField(env, clazz.get(), field->fieldId, static_cast<jchar>(GET_REGISTER(vdst))); break;
+            case 'S': wrapper->SetStaticShortField(env, clazz.get(), field->fieldId, static_cast<jshort>(GET_REGISTER(vdst))); break;
+            case 'I': wrapper->SetStaticIntField(env, clazz.get(), field->fieldId, GET_REGISTER(vdst)); break;
+            case 'F': wrapper->SetStaticFloatField(env, clazz.get(), field->fieldId, GET_REGISTER_FLOAT(vdst)); break;
+            case 'J': wrapper->SetStaticLongField(env, clazz.get(), field->fieldId, GET_REGISTER_WIDE(vdst)); break;
+            case 'D': wrapper->SetStaticDoubleField(env, clazz.get(), field->fieldId, GET_REGISTER_DOUBLE(vdst)); break;
+            case '[':
+            case 'L': wrapper->SetStaticObjectField(env, clazz.get(), field->fieldId, GET_REGISTER_AS_OBJECT(vdst)); break;
+            default: goto readerFailed;
+        }
+        if (wrapper->ExceptionCheck(env)) {
+            GOTO_exceptionThrown();
+        }
+    }
+    FINISH(2);
+    GOTO_TARGET_END
+
+
     GOTO_TARGET(invokeVirtual, bool methodCallRange, bool)
     {
         jobject thisPtr;
-
-
-        vsrc1 = INST_AA(inst);      /* AA (count) or BA (count + arg 5) */
-        ref = FETCH(1);             /* method ref */
-        vdst = FETCH(2);            /* 4 regs -or- first reg */
-
-/*
- * The object against which we are executing a method is always
- * in the first argument.
- */
+        vsrc1 = INST_AA(inst);
+        ref = FETCH(1);
+        vdst = FETCH(2);
         if (methodCallRange) {
-            assert(vsrc1 > 0);
-            ILOGV("|invoke-virtual-range args=%d @0x%04x {regs=v%d-v%d}",
-                  vsrc1, ref, vdst, vdst + vsrc1 - 1);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst);
         } else {
-            assert((vsrc1 >> 4) > 0);
-            ILOGV("|invoke-virtual args=%d @0x%04x {regs=0x%04x %x}",
-                  vsrc1 >> 4, ref, vdst, vsrc1 & 0x0f);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst & 0x0f);
         }
-
         if (thisPtr == NULL) {
             dvmThrowNullPointerException(env, NULL);
             GOTO_exceptionThrown();
         }
-
         methodToCall = dvmResolver->dvmResolveMethod(env, ref, false);
-
         if (methodToCall == NULL) {
             GOTO_exceptionThrown();
         }
-
         INVOKE_METHOD(
                 {
                     switch (returnCh) {
-                        case 'Z':
-                            retval.i = wrapper->CallBooleanMethodA(env,
-                                                                   thisPtr,
-                                                                   methodToCall->methodId,
-                                                                   args + 1);
-                            break;
-                        case 'B':
-                            retval.i = wrapper->CallByteMethodA(env,
-                                                                thisPtr,
-                                                                methodToCall->methodId,
-                                                                args + 1);
-                            break;
-                        case 'C':
-                            retval.i = wrapper->CallCharMethodA(env,
-                                                                thisPtr,
-                                                                methodToCall->methodId,
-                                                                args + 1);
-                            break;
-                        case 'S':
-                            retval.i = wrapper->CallShortMethodA(env,
-                                                                 thisPtr,
-                                                                 methodToCall->methodId,
-                                                                 args + 1);
-                            break;
-                        case 'I':
-                            retval.i = wrapper->CallIntMethodA(env,
-                                                               thisPtr,
-                                                               methodToCall->methodId,
-                                                               args + 1);
-                            break;
-                        case 'F':
-                            retval.f = wrapper->CallFloatMethodA(env,
-                                                                 thisPtr,
-                                                                 methodToCall->methodId,
-                                                                 args + 1);
-                            break;
-                        case 'J':
-                            retval.j = wrapper->CallLongMethodA(env,
-                                                                thisPtr,
-                                                                methodToCall->methodId,
-                                                                args + 1);
-                            break;
-                        case 'D':
-                            retval.d = wrapper->CallDoubleMethodA(env,
-                                                                  thisPtr,
-                                                                  methodToCall->methodId,
-                                                                  args + 1);
-                            break;
-                        case 'L':
-                            retval.l = wrapper->CallObjectMethodA(env,
-                                                                  thisPtr,
-                                                                  methodToCall->methodId,
-                                                                  args + 1);
-                            break;
-                        case 'V':
-                            wrapper->CallVoidMethodA(env,
-                                                     thisPtr,
-                                                     methodToCall->methodId,
-                                                     args + 1);
-                            break;
+                        case 'Z': retval.i = wrapper->CallBooleanMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'B': retval.i = wrapper->CallByteMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'C': retval.i = wrapper->CallCharMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'S': retval.i = wrapper->CallShortMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'I': retval.i = wrapper->CallIntMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'F': retval.f = wrapper->CallFloatMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'J': retval.j = wrapper->CallLongMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'D': retval.d = wrapper->CallDoubleMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'L': retval.l = wrapper->CallObjectMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'V': wrapper->CallVoidMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
                         default:;
                     }
-
                 });
     }
     GOTO_TARGET_END
@@ -3337,203 +3136,79 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
     GOTO_TARGET(invokeSuper, bool methodCallRange)
     {
         jobject thisPtr;
-
-        vsrc1 = INST_AA(inst);      /* AA (count) or BA (count + arg 5) */
-        ref = FETCH(1);             /* method ref */
-        vdst = FETCH(2);            /* 4 regs -or- first reg */
-
+        vsrc1 = INST_AA(inst);
+        ref = FETCH(1);
+        vdst = FETCH(2);
         if (methodCallRange) {
-            ILOGV("|invoke-super-range args=%d @0x%04x {regs=v%d-v%d}",
-                  vsrc1, ref, vdst, vdst + vsrc1 - 1);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst);
         } else {
-            ILOGV("|invoke-super args=%d @0x%04x {regs=0x%04x %x}",
-                  vsrc1 >> 4, ref, vdst, vsrc1 & 0x0f);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst & 0x0f);
         }
-
         if (thisPtr == NULL) {
             dvmThrowNullPointerException(env, NULL);
             GOTO_exceptionThrown();
         }
-
         methodToCall = dvmResolver->dvmResolveMethod(env, ref, false);
-
         if (methodToCall == NULL) {
             GOTO_exceptionThrown();
         }
-
         INVOKE_METHOD(
                 {
                     ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, methodToCall->classIdx));
                     if (clazz.get() == NULL) {
-                        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Class resolve failed");
+                        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
                     } else switch (returnCh) {
-                        case 'Z':
-                            retval.i = wrapper->CallNonvirtualBooleanMethodA(env,
-                                                                             thisPtr,
-                                                                             clazz.get(),
-                                                                             methodToCall->methodId,
-                                                                             args + 1);
-                            break;
-                        case 'B':
-                            retval.i = wrapper->CallNonvirtualByteMethodA(env,
-                                                                          thisPtr,
-                                                                          clazz.get(),
-                                                                          methodToCall->methodId,
-                                                                          args + 1);
-                            break;
-                        case 'C':
-                            retval.i = wrapper->CallNonvirtualCharMethodA(env,
-                                                                          thisPtr,
-                                                                          clazz.get(),
-                                                                          methodToCall->methodId,
-                                                                          args + 1);
-                            break;
-                        case 'S':
-                            retval.i = wrapper->CallNonvirtualShortMethodA(env,
-                                                                           thisPtr,
-                                                                           clazz.get(),
-                                                                           methodToCall->methodId,
-                                                                           args + 1);
-                            break;
-                        case 'I':
-                            retval.i = wrapper->CallNonvirtualIntMethodA(env,
-                                                                         thisPtr,
-                                                                         clazz.get(),
-                                                                         methodToCall->methodId,
-                                                                         args + 1);
-                            break;
-                        case 'F':
-                            retval.f = wrapper->CallNonvirtualFloatMethodA(env,
-                                                                           thisPtr,
-                                                                           clazz.get(),
-                                                                           methodToCall->methodId,
-                                                                           args + 1);
-                            break;
-                        case 'J':
-                            retval.j = wrapper->CallNonvirtualLongMethodA(env,
-                                                                          thisPtr,
-                                                                          clazz.get(),
-                                                                          methodToCall->methodId,
-                                                                          args + 1);
-                            break;
-                        case 'D':
-                            retval.d = wrapper->CallNonvirtualDoubleMethodA(env,
-                                                                            thisPtr,
-                                                                            clazz.get(),
-                                                                            methodToCall->methodId,
-                                                                            args + 1);
-                            break;
-                        case 'L':
-                            retval.l = wrapper->CallNonvirtualObjectMethodA(env,
-                                                                            thisPtr,
-                                                                            clazz.get(),
-                                                                            methodToCall->methodId,
-                                                                            args + 1);
-                            break;
-                        case 'V':
-                            wrapper->CallNonvirtualVoidMethodA(env,
-                                                               thisPtr,
-                                                               clazz.get(),
-                                                               methodToCall->methodId,
-                                                               args + 1);
-                            break;
+                        case 'Z': retval.i = wrapper->CallNonvirtualBooleanMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'B': retval.i = wrapper->CallNonvirtualByteMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'C': retval.i = wrapper->CallNonvirtualCharMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'S': retval.i = wrapper->CallNonvirtualShortMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'I': retval.i = wrapper->CallNonvirtualIntMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'F': retval.f = wrapper->CallNonvirtualFloatMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'J': retval.j = wrapper->CallNonvirtualLongMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'D': retval.d = wrapper->CallNonvirtualDoubleMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'L': retval.l = wrapper->CallNonvirtualObjectMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'V': wrapper->CallNonvirtualVoidMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
                         default:;
                     }
                 });
-
     }
     GOTO_TARGET_END
 
     GOTO_TARGET(invokeInterface, bool methodCallRange)
     {
+        NMMP_NO_FOLD(0x172u);
         jobject thisPtr;
-
-
-        vsrc1 = INST_AA(inst);      /* AA (count) or BA (count + arg 5) */
-        ref = FETCH(1);             /* method ref */
-        vdst = FETCH(2);            /* 4 regs -or- first reg */
-
-/*
- * The object against which we are executing a method is always
- * in the first argument.
- */
+        vsrc1 = INST_AA(inst);
+        ref = FETCH(1);
+        vdst = FETCH(2);
         if (methodCallRange) {
-            assert(vsrc1 > 0);
-            ILOGV("|invoke-interface-range args=%d @0x%04x {regs=v%d-v%d}",
-                  vsrc1, ref, vdst, vdst + vsrc1 - 1);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst);
         } else {
-            assert((vsrc1 >> 4) > 0);
-            ILOGV("|invoke-interface args=%d @0x%04x {regs=0x%04x %x}",
-                  vsrc1 >> 4, ref, vdst, vsrc1 & 0x0f);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst & 0x0f);
         }
         if (thisPtr == NULL) {
-            dvmThrowNullPointerException(env,
-                                         NULL);
+            dvmThrowNullPointerException(env, NULL);
             GOTO_exceptionThrown();
         }
         methodToCall = dvmResolver->dvmResolveMethod(env, ref, false);
-
         if (methodToCall == NULL) {
             GOTO_exceptionThrown();
         }
         INVOKE_METHOD(
                 {
                     switch (returnCh) {
-                        case 'Z':
-                            retval.i = wrapper->CallBooleanMethodA(env, thisPtr,
-                                                                   methodToCall->methodId,
-                                                                   args + 1);
-                            break;
-                        case 'B':
-                            retval.i = wrapper->CallByteMethodA(env, thisPtr,
-                                                                methodToCall->methodId,
-                                                                args + 1);
-                            break;
-                        case 'C':
-                            retval.i = wrapper->CallCharMethodA(env, thisPtr,
-                                                                methodToCall->methodId,
-                                                                args + 1);
-                            break;
-                        case 'S':
-                            retval.i = wrapper->CallShortMethodA(env, thisPtr,
-                                                                 methodToCall->methodId,
-                                                                 args + 1);
-                            break;
-                        case 'I':
-                            retval.i = wrapper->CallIntMethodA(env, thisPtr, methodToCall->methodId,
-                                                               args + 1);
-                            break;
-                        case 'F':
-                            retval.f = wrapper->CallFloatMethodA(env, thisPtr,
-                                                                 methodToCall->methodId,
-                                                                 args + 1);
-                            break;
-                        case 'J':
-                            retval.j = wrapper->CallLongMethodA(env, thisPtr,
-                                                                methodToCall->methodId,
-                                                                args + 1);
-                            break;
-                        case 'D':
-                            retval.d = wrapper->CallDoubleMethodA(env, thisPtr,
-                                                                  methodToCall->methodId,
-                                                                  args + 1);
-                            break;
-                        case 'L':
-                            retval.l = wrapper->CallObjectMethodA(env, thisPtr,
-                                                                  methodToCall->methodId,
-                                                                  args + 1);
-                            break;
-                        case 'V':
-                            wrapper->CallVoidMethodA(env, thisPtr, methodToCall->methodId,
-                                                     args + 1);
-                            break;
+                        case 'Z': retval.i = wrapper->CallBooleanMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'B': retval.i = wrapper->CallByteMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'C': retval.i = wrapper->CallCharMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'S': retval.i = wrapper->CallShortMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'I': retval.i = wrapper->CallIntMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'F': retval.f = wrapper->CallFloatMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'J': retval.j = wrapper->CallLongMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'D': retval.d = wrapper->CallDoubleMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'L': retval.l = wrapper->CallObjectMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
+                        case 'V': wrapper->CallVoidMethodA(env, thisPtr, methodToCall->methodId, args + 1); break;
                         default:;
                     }
-
                 });
     }
     GOTO_TARGET_END
@@ -3541,109 +3216,42 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
     GOTO_TARGET(invokeDirect, bool methodCallRange)
     {
         jobject thisPtr;
-
-
-        vsrc1 = INST_AA(inst);      /* AA (count) or BA (count + arg 5) */
-        ref = FETCH(1);             /* method ref */
-        vdst = FETCH(2);            /* 4 regs -or- first reg */
-
+        vsrc1 = INST_AA(inst);
+        ref = FETCH(1);
+        vdst = FETCH(2);
         if (methodCallRange) {
-            ILOGV("|invoke-direct-range args=%d @0x%04x {regs=v%d-v%d}",
-                  vsrc1, ref, vdst, vdst + vsrc1 - 1);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst);
         } else {
-            ILOGV("|invoke-direct args=%d @0x%04x {regs=0x%04x %x}",
-                  vsrc1 >> 4, ref, vdst, vsrc1 & 0x0f);
             thisPtr = GET_REGISTER_AS_OBJECT(vdst & 0x0f);
         }
         if (thisPtr == NULL) {
             dvmThrowNullPointerException(env, NULL);
             GOTO_exceptionThrown();
         }
-
         methodToCall = dvmResolver->dvmResolveMethod(env, ref, false);
-
         if (methodToCall == NULL) {
             GOTO_exceptionThrown();
         }
-
         INVOKE_METHOD(
                 {
                     ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, methodToCall->classIdx));
                     if (clazz.get() == NULL) {
-                        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Class resolve failed");
+                        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
                     } else switch (returnCh) {
-                        case 'Z':
-                            retval.i = wrapper->CallNonvirtualBooleanMethodA(env,
-                                                                             thisPtr,
-                                                                             clazz.get(),
-                                                                             methodToCall->methodId,
-                                                                             args + 1);
-                            break;
-                        case 'B':
-                            retval.i = wrapper->CallNonvirtualByteMethodA(env,
-                                                                          thisPtr,
-                                                                          clazz.get(),
-                                                                          methodToCall->methodId,
-                                                                          args + 1);
-                            break;
-                        case 'C':
-                            retval.i = wrapper->CallNonvirtualCharMethodA(env,
-                                                                          thisPtr,
-                                                                          clazz.get(),
-                                                                          methodToCall->methodId,
-                                                                          args + 1);
-                            break;
-                        case 'S':
-                            retval.i = wrapper->CallNonvirtualShortMethodA(env,
-                                                                           thisPtr,
-                                                                           clazz.get(),
-                                                                           methodToCall->methodId,
-                                                                           args + 1);
-                            break;
-                        case 'I':
-                            retval.i = wrapper->CallNonvirtualIntMethodA(env,
-                                                                         thisPtr,
-                                                                         clazz.get(),
-                                                                         methodToCall->methodId,
-                                                                         args + 1);
-                            break;
-                        case 'F':
-                            retval.f = wrapper->CallNonvirtualFloatMethodA(env,
-                                                                           thisPtr,
-                                                                           clazz.get(),
-                                                                           methodToCall->methodId,
-                                                                           args + 1);
-                            break;
-                        case 'J':
-                            retval.j = wrapper->CallNonvirtualLongMethodA(env,
-                                                                          thisPtr,
-                                                                          clazz.get(),
-                                                                          methodToCall->methodId,
-                                                                          args + 1);
-                            break;
-                        case 'D':
-                            retval.d = wrapper->CallNonvirtualDoubleMethodA(env,
-                                                                            thisPtr,
-                                                                            clazz.get(),
-                                                                            methodToCall->methodId,
-                                                                            args + 1);
-                            break;
-                        case 'L':
-                            retval.l = wrapper->CallNonvirtualObjectMethodA(env,
-                                                                            thisPtr,
-                                                                            clazz.get(),
-                                                                            methodToCall->methodId,
-                                                                            args + 1);
-                            break;
+                        case 'Z': retval.i = wrapper->CallNonvirtualBooleanMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'B': retval.i = wrapper->CallNonvirtualByteMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'C': retval.i = wrapper->CallNonvirtualCharMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'S': retval.i = wrapper->CallNonvirtualShortMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'I': retval.i = wrapper->CallNonvirtualIntMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'F': retval.f = wrapper->CallNonvirtualFloatMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'J': retval.j = wrapper->CallNonvirtualLongMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'D': retval.d = wrapper->CallNonvirtualDoubleMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
+                        case 'L': retval.l = wrapper->CallNonvirtualObjectMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
                         case 'V':
                             if (gVm.clsString != NULL
                                     && wrapper->IsSameObject(env, clazz.get(), gVm.clsString)
                                     && !wrapper->IsInstanceOf(env, thisPtr, gVm.clsString)) {
-                                jobject strObj = wrapper->NewObjectA(env,
-                                                                     clazz.get(),
-                                                                     methodToCall->methodId,
-                                                                     args + 1);
+                                jobject strObj = wrapper->NewObjectA(env, clazz.get(), methodToCall->methodId, args + 1);
                                 if (strObj != NULL && !wrapper->ExceptionCheck(env)) {
                                     const u4 thisReg = methodCallRange ? vdst : (vdst & 0x0f);
                                     const u4 scanLimit = regCap ? regCap : (thisReg + 1);
@@ -3668,95 +3276,40 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
                                     wrapper->DeleteLocalRef(env, strObj);
                                 }
                             } else {
-                                wrapper->CallNonvirtualVoidMethodA(env,
-                                                                   thisPtr,
-                                                                   clazz.get(),
-                                                                   methodToCall->methodId,
-                                                                   args + 1);
+                                wrapper->CallNonvirtualVoidMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1);
                             }
                             break;
                         default:;
                     }
                 });
-
     }
     GOTO_TARGET_END
 
     GOTO_TARGET(invokeStatic, bool methodCallRange)
     {
-
-        vsrc1 = INST_AA(inst);      /* AA (count) or BA (count + arg 5) */
-        ref = FETCH(1);             /* method ref */
-        vdst = FETCH(2);            /* 4 regs -or- first reg */
-
-        if (methodCallRange)
-            ILOGV("|invoke-static-range args=%d @0x%04x {regs=v%d-v%d}",
-                  vsrc1, ref, vdst, vdst + vsrc1 - 1);
-        else
-            ILOGV("|invoke-static args=%d @0x%04x {regs=0x%04x %x}",
-                  vsrc1 >> 4, ref, vdst, vsrc1 & 0x0f);
-
+        vsrc1 = INST_AA(inst);
+        ref = FETCH(1);
+        vdst = FETCH(2);
         methodToCall = dvmResolver->dvmResolveMethod(env, ref, true);
-
         if (methodToCall == NULL) {
             GOTO_exceptionThrown();
         }
-
         INVOKE_STATIC_METHOD(
                 {
                     ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, methodToCall->classIdx));
                     if (clazz.get() == NULL) {
-                        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Class resolve failed");
+                        if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
                     } else switch (returnCh) {
-                        case 'Z':
-                            retval.i = wrapper->CallStaticBooleanMethodA(env, clazz.get(),
-                                                                         methodToCall->methodId,
-                                                                         args);
-                            break;
-                        case 'B':
-                            retval.i = wrapper->CallStaticByteMethodA(env, clazz.get(),
-                                                                      methodToCall->methodId,
-                                                                      args);
-                            break;
-                        case 'C':
-                            retval.i = wrapper->CallStaticCharMethodA(env, clazz.get(),
-                                                                      methodToCall->methodId,
-                                                                      args);
-                            break;
-                        case 'S':
-                            retval.i = wrapper->CallStaticShortMethodA(env, clazz.get(),
-                                                                       methodToCall->methodId,
-                                                                       args);
-                            break;
-                        case 'I':
-                            retval.i = wrapper->CallStaticIntMethodA(env, clazz.get(),
-                                                                     methodToCall->methodId,
-                                                                     args);
-                            break;
-                        case 'F':
-                            retval.f = wrapper->CallStaticFloatMethodA(env, clazz.get(),
-                                                                       methodToCall->methodId,
-                                                                       args);
-                            break;
-                        case 'J':
-                            retval.j = wrapper->CallStaticLongMethodA(env, clazz.get(),
-                                                                      methodToCall->methodId,
-                                                                      args);
-                            break;
-                        case 'D':
-                            retval.d = wrapper->CallStaticDoubleMethodA(env, clazz.get(),
-                                                                        methodToCall->methodId,
-                                                                        args);
-                            break;
-                        case 'L':
-                            retval.l = wrapper->CallStaticObjectMethodA(env, clazz.get(),
-                                                                        methodToCall->methodId,
-                                                                        args);
-                            break;
-                        case 'V':
-                            wrapper->CallStaticVoidMethodA(env, clazz.get(), methodToCall->methodId,
-                                                           args);
-                            break;
+                        case 'Z': retval.i = wrapper->CallStaticBooleanMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'B': retval.i = wrapper->CallStaticByteMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'C': retval.i = wrapper->CallStaticCharMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'S': retval.i = wrapper->CallStaticShortMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'I': retval.i = wrapper->CallStaticIntMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'F': retval.f = wrapper->CallStaticFloatMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'J': retval.j = wrapper->CallStaticLongMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'D': retval.d = wrapper->CallStaticDoubleMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'L': retval.l = wrapper->CallStaticObjectMethodA(env, clazz.get(), methodToCall->methodId, args); break;
+                        case 'V': wrapper->CallStaticVoidMethodA(env, clazz.get(), methodToCall->methodId, args); break;
                         default:;
                     }
                 });
@@ -3791,7 +3344,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         ScopedLocalRef<jthrowable> exception(env, wrapper->ExceptionOccurred(env));
         wrapper->ExceptionClear(env);
         if (exception.get() == NULL) {
-            dvmThrowInternalError(env, "Missing pending exception");
+            dvmThrowInternalError(env, NULL);
             retval = {};
             GOTO_bail();
         }
@@ -3874,7 +3427,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
             wrapper->DeleteLocalRef(env, savedException);
         }
     }
-    if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, "Invalid VM reader access");
+    if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
     retval = {};
     bail:
     ILOGD("|-- Leaving interpreter loop");      // note "curMethod" may be NULL

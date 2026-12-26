@@ -5,11 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define NMMP_OUTER_GUARD_PASS_TOKEN UINT64_C(0x7c9e3a51d4b8260f)
+
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include <asm/unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static inline long nmmp_outer_raw_openat(int dirfd, const char *path, int flags) {
     register long x0 __asm__("x0") = dirfd;
@@ -34,6 +37,26 @@ static inline long nmmp_outer_raw_close(int fd) {
     register long x0 __asm__("x0") = fd;
     register long x8 __asm__("x8") = __NR_close;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+static inline long nmmp_outer_raw_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x2 __asm__("x2") = prot;
+    register long x3 __asm__("x3") = flags;
+    register long x4 __asm__("x4") = fd;
+    register long x5 __asm__("x5") = off;
+    register long x8 __asm__("x8") = __NR_mmap;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
+    return x0;
+}
+
+static inline long nmmp_outer_raw_munmap(void *addr, size_t len) {
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x8 __asm__("x8") = __NR_munmap;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
     return x0;
 }
 
@@ -73,6 +96,15 @@ static inline int nmmp_outer_check_tracer(void) {
     long fd = nmmp_outer_raw_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
     memset(path, 0, sizeof(path));
     if (fd < 0) return 0; /* Do not false-positive if procfs is restricted. */
+
+    /* Real procfs /proc/self/status cannot be mmap'd (-ENODEV). If mmap succeeds,
+       the path was redirected to a fake regular file by an IO hook. */
+    long mapped = nmmp_outer_raw_mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, (int)fd, 0);
+    if ((unsigned long)mapped < (unsigned long)-4095L) {
+        nmmp_outer_raw_munmap((void *)mapped, 4096);
+        nmmp_outer_raw_close((int)fd);
+        return -1;
+    }
 
     char buf[4096];
     size_t used = 0;
@@ -162,16 +194,108 @@ static inline int nmmp_outer_check_maps(void) {
     return detected;
 }
 
-static inline int nmmp_outer_pre_unpack_check(void) {
-#if defined(NMMP_PROTECTION_POLICY_FLAGS) && ((NMMP_PROTECTION_POLICY_FLAGS) & 1u)
-    if (nmmp_outer_check_tracer() != 0) return -1;
-    if (nmmp_outer_check_maps() != 0) return -1;
-#endif
+static inline int nmmp_outer_check_tcp_line(const char *line, size_t len) {
+    /* /proc/net/tcp: sl local_address rem_address st ... */
+    size_t i = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    while (i < len && line[i] != ' ' && line[i] != '\t') ++i; /* sl */
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    size_t local_start = i;
+    while (i < len && line[i] != ' ' && line[i] != '\t') ++i;
+    size_t local_end = i;
+    const char *colon = NULL;
+    for (size_t k = local_start; k < local_end; ++k) {
+        if (line[k] == ':') colon = line + k;
+    }
+    if (!colon || (size_t)((line + local_end) - (colon + 1)) != 4u) return 0;
+    /* Check port 0x5D8A (23946, IDA android_server64 default port), case-insensitive */
+    static const uint8_t kPortTag[4] = {0x6f, 0x3e, 0x62, 0x3b};
+    for (size_t k = 0; k < 4u; ++k) {
+        if ((nmmp_outer_lower((uint8_t)colon[1 + k]) ^ 0x5au) != kPortTag[k]) return 0;
+    }
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    while (i < len && line[i] != ' ' && line[i] != '\t') ++i; /* rem_address */
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i + 2u <= len && line[i] == '0' && nmmp_outer_lower((uint8_t)line[i + 1]) == 'a') {
+        return -1; /* TCP_LISTEN */
+    }
     return 0;
 }
 
+static inline int nmmp_outer_scan_tcp_file(const char *path) {
+    long fd = nmmp_outer_raw_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[4096];
+    char line[512];
+    size_t line_len = 0;
+    int overflow = 0;
+    int detected = 0;
+    for (;;) {
+        long n = nmmp_outer_raw_read((int)fd, buf, sizeof(buf));
+        if (n == -EINTR) continue;
+        if (n <= 0) break;
+        for (long i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                if (!overflow && nmmp_outer_check_tcp_line(line, line_len) != 0) {
+                    detected = -1;
+                    break;
+                }
+                line_len = 0;
+                overflow = 0;
+            } else if (!overflow) {
+                if (line_len + 1 < sizeof(line)) line[line_len++] = buf[i];
+                else overflow = 1;
+            }
+        }
+        if (detected) break;
+    }
+    if (!detected && line_len && !overflow && nmmp_outer_check_tcp_line(line, line_len) != 0) {
+        detected = -1;
+    }
+    nmmp_outer_raw_close((int)fd);
+    return detected;
+}
+
+static inline int nmmp_outer_check_ida_port(void) {
+    /* XOR 0x5a: "/proc/net/tcp", "/proc/net/tcp6" */
+    static const volatile uint8_t kTcpPath[] = {
+        0x75,0x2a,0x28,0x35,0x39,0x75,0x34,0x3f,0x2e,0x75,0x2e,0x39,0x2a
+    };
+    static const volatile uint8_t kTcp6Path[] = {
+        0x75,0x2a,0x28,0x35,0x39,0x75,0x34,0x3f,0x2e,0x75,0x2e,0x39,0x2a,0x6c
+    };
+    char path[sizeof(kTcp6Path) + 1];
+    nmmp_outer_decode(kTcpPath, sizeof(kTcpPath), path);
+    int detected = nmmp_outer_scan_tcp_file(path);
+    memset(path, 0, sizeof(path));
+    if (detected != 0) return detected;
+    nmmp_outer_decode(kTcp6Path, sizeof(kTcp6Path), path);
+    detected = nmmp_outer_scan_tcp_file(path);
+    memset(path, 0, sizeof(path));
+    return detected;
+}
+
+static inline uint64_t nmmp_outer_pre_unpack_guard(void) {
+#if defined(NMMP_PROTECTION_POLICY_FLAGS) && ((NMMP_PROTECTION_POLICY_FLAGS) & 1u)
+    const uint64_t kSeed  = UINT64_C(0x13579bdf2468ace0);
+    const uint64_t kStep1 = UINT64_C(0x2a4c6e80193b5d71);
+    const uint64_t kStep2 = UINT64_C(0x417395b7c2d4e6f8);
+    const uint64_t kStep3 = kSeed ^ kStep1 ^ kStep2 ^ NMMP_OUTER_GUARD_PASS_TOKEN;
+    uint64_t acc = kSeed;
+    if (nmmp_outer_check_tracer() != 0) return acc ^ UINT64_C(0x1111222233334444);
+    acc ^= kStep1;
+    if (nmmp_outer_check_maps() != 0) return acc ^ UINT64_C(0x5555666677778888);
+    acc ^= kStep2;
+    if (nmmp_outer_check_ida_port() != 0) return acc ^ UINT64_C(0x9999aaaabbbbcccc);
+    acc ^= kStep3;
+    return acc;
 #else
-static inline int nmmp_outer_pre_unpack_check(void) { return 0; }
+    return NMMP_OUTER_GUARD_PASS_TOKEN;
+#endif
+}
+
+#else
+static inline uint64_t nmmp_outer_pre_unpack_guard(void) { return NMMP_OUTER_GUARD_PASS_TOKEN; }
 #endif
 
 #endif

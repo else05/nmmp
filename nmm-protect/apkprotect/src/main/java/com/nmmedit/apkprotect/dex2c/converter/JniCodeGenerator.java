@@ -11,6 +11,7 @@ import com.google.common.collect.HashMultimap;
 import com.nmmedit.apkprotect.dex2c.DexConfig;
 import com.nmmedit.apkprotect.dex2c.DemandCodec;
 import com.nmmedit.apkprotect.dex2c.DemandModule;
+import com.nmmedit.apkprotect.dex2c.GeneratorRandom;
 import com.nmmedit.apkprotect.dex2c.ProtectionManifest;
 import com.nmmedit.apkprotect.dex2c.ProtectionContext;
 import com.nmmedit.apkprotect.dex2c.converter.instructionrewriter.InstructionRewriter;
@@ -189,14 +190,14 @@ public class JniCodeGenerator {
             writer.write("    bool nmmp_entry_allowed;\n"
                     + "    uint64_t nmmp_now = 0;\n"
                     + "    NMMP_CHECK_PROTECTION_ENTRIES_NOW(nmmp_entry_allowed, nmmp_now);\n"
-                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env, \"Protected execution unavailable\"); " + retStmt + " }\n"
-                    + "    if (!nmmp_vm_require_ready()) { nmmp_vm_fail(); nmmp_throw_internal(env, \"Protected execution unavailable\"); " + retStmt + " }\n"
-                    + "    if (!nmmpProtectionVerifySensitiveCallAt(env, nmmp_now)) { nmmp_throw_internal(env, \"Sensitive operation unavailable\"); " + retStmt + " }\n");
+                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env); " + retStmt + " }\n"
+                    + "    if (!nmmp_vm_require_ready()) { nmmp_vm_fail(); nmmp_throw_internal(env); " + retStmt + " }\n"
+                    + "    if (!nmmpProtectionVerifySensitiveCallAt(env, nmmp_now)) { nmmp_throw_internal(env); " + retStmt + " }\n");
         } else {
             writer.write("    bool nmmp_entry_allowed;\n"
                     + "    uint64_t nmmp_now = 0;\n"
                     + "    NMMP_CHECK_PROTECTION_ENTRIES_NOW(nmmp_entry_allowed, nmmp_now);\n"
-                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env, \"Protected execution unavailable\"); " + retStmt + " }\n"
+                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env); " + retStmt + " }\n"
                     + "    if (!nmmp_require_ready_at(env, nmmp_now)) " + retStmt + "\n");
         }
 
@@ -285,23 +286,24 @@ public class JniCodeGenerator {
         codeWriter.write(
                 "extern bool nmmp_vm_require_ready(void);\n"
                         + "extern void nmmp_vm_fail(void);\n"
-                        + "static void nmmp_throw_internal(JNIEnv *env, const char *message) {\n"
+                        + "static void nmmp_throw_internal(JNIEnv *env) {\n"
                         + "    if (!(*env)->ExceptionCheck(env)) {\n"
                         + "        jclass error = (*env)->FindClass(env, \"java/lang/InternalError\");\n"
-                        + "        if (error) { (*env)->ThrowNew(env, error, message); (*env)->DeleteLocalRef(env, error); }\n"
+                        + "        if (error) { (*env)->ThrowNew(env, error, NULL); (*env)->DeleteLocalRef(env, error); }\n"
                         + "    }\n"
                         + "}\n"
                         + "static bool nmmp_require_ready_at(JNIEnv *env, uint64_t nowNanos) {\n"
                         + "    if (nmmp_vm_require_ready() && nmmpProtectionAllowCallAt(env, nowNanos)) return true;\n"
                         + "    nmmp_vm_fail();\n"
-                        + "    nmmp_throw_internal(env, \"Protected execution unavailable\");\n"
+                        + "    nmmp_throw_internal(env);\n"
                         + "    return false;\n"
                         + "}\n"
                         + "static bool nmmp_require_ready(JNIEnv *env) {\n"
                         + "    if (nmmp_vm_require_ready() && nmmpProtectionAllowCall(env)) return true;\n"
                         + "    nmmp_vm_fail();\n"
-                        + "    nmmp_throw_internal(env, \"Protected execution unavailable\");\n"
-                        + "    return false;\n}\n");
+                        + "    nmmp_throw_internal(env);\n"
+                        + "    return false;\n"
+                        + "}\n");
         codeWriter.write("static vmDemandModule nmmpModule;\n\n");
         for (DexBackedClassDef classDef : dexFile.getClasses()) {
             for (DexBackedMethod method : classDef.getMethods()) {
@@ -399,11 +401,14 @@ public class JniCodeGenerator {
         final References references = resolverCodeGenerator.getReferences();
         final List<String> classes = new ArrayList<>(handledNativeMethods.keySet());
         Collections.sort(classes);
+        final Random orderRandom = GeneratorRandom.create("native-method-order", module.moduleId);
+        Collections.shuffle(classes, orderRandom);
         for (String clazz : classes) {
 
             int startIdx = methodIdx;
             List<MyMethod> methods = new ArrayList<>(handledNativeMethods.get(clazz));
             methods.sort(Comparator.comparing(JniCodeGenerator::methodIdentity));
+            Collections.shuffle(methods, orderRandom);
             for (MyMethod method : methods) {
                 int nameIdx = references.getStringItemIndex(method.name);
                 int sigIdx = references.getStringItemIndex(MyMethodUtil.getMethodSignature(method.parameterTypes, method.returnType));

@@ -17,6 +17,7 @@
 #include "ProtectionMarker.h"
 #include "PrivateLoaderState.h"
 #include "VmCodec.h"
+#include "JNIWrapper.h"
 
 extern "C" {
 void vmExecuteToken(void);
@@ -83,13 +84,16 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
         {NMMP_CHECK_TRACER, NMMP_POLICY_CHECK_DEBUG, "TracerPid", false},
         {NMMP_CHECK_JAVA_DEBUG, NMMP_POLICY_CHECK_DEBUG, "JavaDebugger", false},
         {NMMP_CHECK_APP_DEBUG, NMMP_POLICY_CHECK_DEBUG, "ApplicationDebuggable", true},
+        {NMMP_CHECK_IDA_PORT, NMMP_POLICY_CHECK_DEBUG, "ProcNetTcp23946", false},
+        {NMMP_CHECK_ART_DEBUGGER, NMMP_POLICY_CHECK_DEBUG, "ArtDebuggerActive", false},
         {NMMP_CHECK_MAPS, NMMP_POLICY_CHECK_MAPS, "InjectedMaps", false},
         {NMMP_CHECK_MODULE_ORIGINS, NMMP_POLICY_CHECK_MAPS, "ModuleOrigins", false},
         {NMMP_CHECK_THREADS, NMMP_POLICY_CHECK_ENVIRONMENT, "ThreadNames", false},
         {NMMP_CHECK_PORT_PRIMARY, NMMP_POLICY_CHECK_ENVIRONMENT, "Loopback27042", false},
         {NMMP_CHECK_PORT_SECONDARY, NMMP_POLICY_CHECK_ENVIRONMENT, "Loopback27043", false},
         {NMMP_CHECK_FRAMEWORK_CLASSES, NMMP_POLICY_CHECK_ENVIRONMENT, "FrameworkClasses", true},
-        {NMMP_CHECK_PACKAGE_CREATOR, NMMP_POLICY_CHECK_ENVIRONMENT, "PackageCreator", true}
+        {NMMP_CHECK_PACKAGE_CREATOR, NMMP_POLICY_CHECK_ENVIRONMENT, "PackageCreator", true},
+        {NMMP_CHECK_APP_ENV, NMMP_POLICY_CHECK_ENVIRONMENT, "AppEnvironment", true}
     };
     unsigned executed = 0, cached = 0, disabled = 0, pass = 0, signal = 0, unknown = 0, na = 0;
     for (const auto &point : points) {
@@ -106,16 +110,13 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
         }
         NMMP_CHECK_LOG("round=%llu point=%s mode=%s status=%s", (unsigned long long)gDiagnosticRound, point.name, mode, status);
     }
-    NMMP_CHECK_LOG("round=%llu environment_points=10 executed=%u cached=%u disabled=%u pass=%u signal=%u unknown=%u not_applicable=%u",
+    NMMP_CHECK_LOG("round=%llu environment_points=13 executed=%u cached=%u disabled=%u pass=%u signal=%u unknown=%u not_applicable=%u",
                    (unsigned long long)gDiagnosticRound, executed, cached, disabled, pass, signal, unknown, na);
 }
 #endif
 
 static uint64_t monotonicNanos() {
-    struct timespec value = {};
-    return clock_gettime(CLOCK_MONOTONIC, &value) == 0
-           ? static_cast<uint64_t>(value.tv_sec) * UINT64_C(1000000000) + value.tv_nsec
-           : 0;
+    return nmmpMonotonicNanosHw();
 }
 
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
@@ -160,7 +161,10 @@ static void recordCheck(NmmpProtectionEvidence *evidence, uint32_t bit, NmmpChec
             : bit == NMMP_CHECK_PORT_PRIMARY ? "port27042"
             : bit == NMMP_CHECK_PORT_SECONDARY ? "port27043"
             : bit == NMMP_CHECK_FRAMEWORK_CLASSES ? "frameworkClasses"
-            : bit == NMMP_CHECK_PACKAGE_CREATOR ? "packageCreator" : "moduleOrigins";
+            : bit == NMMP_CHECK_PACKAGE_CREATOR ? "packageCreator"
+            : bit == NMMP_CHECK_IDA_PORT ? "idaPort23946"
+            : bit == NMMP_CHECK_ART_DEBUGGER ? "artDebuggerActive"
+            : bit == NMMP_CHECK_APP_ENV ? "appEnvironment" : "moduleOrigins";
     const char *result = status == NMMP_CHECK_PASS ? "PASS"
             : status == NMMP_CHECK_SIGNAL ? "SIGNAL"
             : status == NMMP_CHECK_UNKNOWN ? "UNKNOWN" : "NOT_APPLICABLE";
@@ -239,14 +243,36 @@ static void applyArtEvidence(NmmpProtectionDecision *result,
     }
 }
 
-static bool readProc(const char *path, char *buffer, size_t capacity, size_t *size) {
+static void decodePolicyXor(const volatile uint8_t *encoded, size_t size, char *out) {
+    for (size_t i = 0; i < size; ++i) out[i] = static_cast<char>(encoded[i] ^ 0x5a);
+    out[size] = '\0';
+}
+
+static bool readProcFile(const char *path, char *buffer, size_t capacity,
+                         size_t *size, bool verifyNonMappable, bool *spoofed) {
+    if (spoofed) *spoofed = false;
     if (!path || !buffer || capacity < 2 || !size) return false;
     const long descriptor = nmmpRawOpenAt(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
     if (descriptor < 0) return false;
+    const int fd = static_cast<int>(descriptor);
+    if (verifyNonMappable) {
+        // Real procfs /proc/self/status rejects mmap with -ENODEV. A successful
+        // mapping proves the path was redirected to a spoofed regular file.
+        const long mapped = nmmpRawMmap(nullptr, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != -ENOSYS
+                && static_cast<unsigned long>(mapped) < static_cast<unsigned long>(-4095L)) {
+            nmmpRawMunmap(reinterpret_cast<void *>(mapped), 4096);
+            nmmpRawClose(fd);
+            if (spoofed) *spoofed = true;
+            *size = 0;
+            buffer[0] = '\0';
+            return true;
+        }
+    }
     size_t used = 0;
     bool valid = true;
     while (used + 1 < capacity) {
-        long count = nmmpRawRead(static_cast<int>(descriptor), buffer + used, capacity - used - 1);
+        long count = nmmpRawRead(fd, buffer + used, capacity - used - 1);
         if (count == -EINTR) continue;
         if (count < 0) { valid = false; break; }
         if (count == 0) break;
@@ -256,14 +282,18 @@ static bool readProc(const char *path, char *buffer, size_t capacity, size_t *si
         char extra;
         long count;
         do {
-            count = nmmpRawRead(static_cast<int>(descriptor), &extra, 1);
+            count = nmmpRawRead(fd, &extra, 1);
         } while (count == -EINTR);
         valid = count == 0;
     }
-    nmmpRawClose(static_cast<int>(descriptor));
+    nmmpRawClose(fd);
     buffer[used] = '\0';
     *size = used;
     return valid;
+}
+
+static bool readProc(const char *path, char *buffer, size_t capacity, size_t *size) {
+    return readProcFile(path, buffer, capacity, size, false, nullptr);
 }
 
 static bool tracerPid(bool *traced) {
@@ -279,9 +309,14 @@ static bool tracerPid(bool *traced) {
     statusPath[sizeof(kStatusPath)] = '\0';
     char buffer[16384];
     size_t size = 0;
-    const bool ok = readProc(statusPath, buffer, sizeof(buffer), &size);
+    bool spoofed = false;
+    const bool ok = readProcFile(statusPath, buffer, sizeof(buffer), &size, true, &spoofed);
     std::memset(statusPath, 0, sizeof(statusPath));
     if (!ok) return false;
+    if (spoofed) {
+        *traced = true;
+        return true;
+    }
     char tracerKey[sizeof(kTracerKey) + 1];
     for (size_t i = 0; i < sizeof(kTracerKey); ++i) tracerKey[i] = static_cast<char>(kTracerKey[i] ^ 0x5a);
     tracerKey[sizeof(kTracerKey)] = '\0';
@@ -365,11 +400,31 @@ static bool javaDebugState(JNIEnv *env, bool *debugged) {
         return valid;
     }
 
-    jclass debugClass = env->FindClass("android/os/Debug");
+    // XOR 0x5a: "android/os/Debug", "isDebuggerConnected", "waitingForDebugger", "()Z"
+    static const volatile uint8_t kDebugCls[] = {
+            0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x75,0x35,0x29,0x75,0x1e,0x3f,0x38,0x2f,0x3d
+    };
+    static const volatile uint8_t kIsDbgConn[] = {
+            0x33,0x29,0x1e,0x3f,0x38,0x2f,0x3d,0x3d,0x3f,0x28,0x19,0x35,0x34,0x34,0x3f,0x39,0x2e,0x3f,0x3e
+    };
+    static const volatile uint8_t kWaitDbg[] = {
+            0x2d,0x3b,0x33,0x2e,0x33,0x34,0x3d,0x1c,0x35,0x28,0x1e,0x3f,0x38,0x2f,0x3d,0x3d,0x3f,0x28
+    };
+    static const volatile uint8_t kBoolSig[] = {0x72,0x73,0x00};
+    char nameBuf[32];
+    char sigBuf[8];
+    decodePolicyXor(kDebugCls, sizeof(kDebugCls), nameBuf);
+    jclass debugClass = env->FindClass(nameBuf);
+    std::memset(nameBuf, 0, sizeof(nameBuf));
     if (!debugClass) return false;
-    connected = env->GetStaticMethodID(debugClass, "isDebuggerConnected", "()Z");
+    decodePolicyXor(kBoolSig, sizeof(kBoolSig), sigBuf);
+    decodePolicyXor(kIsDbgConn, sizeof(kIsDbgConn), nameBuf);
+    connected = env->GetStaticMethodID(debugClass, nameBuf, sigBuf);
+    decodePolicyXor(kWaitDbg, sizeof(kWaitDbg), nameBuf);
     waiting = connected && !env->ExceptionCheck()
-            ? env->GetStaticMethodID(debugClass, "waitingForDebugger", "()Z") : nullptr;
+            ? env->GetStaticMethodID(debugClass, nameBuf, sigBuf) : nullptr;
+    std::memset(nameBuf, 0, sizeof(nameBuf));
+    std::memset(sigBuf, 0, sizeof(sigBuf));
     if (!connected || !waiting || env->ExceptionCheck()) {
         env->DeleteLocalRef(debugClass);
         return false;
@@ -405,10 +460,24 @@ static bool javaDebugState(JNIEnv *env, bool *debugged) {
 
 static bool applicationDebuggable(JNIEnv *env, jobject context, bool *debuggable) {
     if (!env || !context || env->ExceptionCheck()) return false;
+    static const volatile uint8_t kGetAppInfo[] = {
+            0x3d,0x3f,0x2e,0x1b,0x2a,0x2a,0x36,0x33,0x39,0x3b,0x2e,0x33,0x35,0x34,0x13,0x34,0x3c,0x35
+    };
+    static const volatile uint8_t kGetAppInfoSig[] = {
+            0x72,0x73,0x16,0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x75,0x39,0x35,0x34,0x2e,0x3f,
+            0x34,0x2e,0x75,0x2a,0x37,0x75,0x1b,0x2a,0x2a,0x36,0x33,0x39,0x3b,0x2e,0x33,0x35,
+            0x34,0x13,0x34,0x3c,0x35,0x61
+    };
+    static const volatile uint8_t kFlagsField[] = {0x3c,0x36,0x3b,0x3d,0x29};
+    char nameBuf[24];
+    char sigBuf[44];
     jclass contextClass = env->GetObjectClass(context);
     if (!contextClass) return false;
-    jmethodID method = env->GetMethodID(
-            contextClass, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;");
+    decodePolicyXor(kGetAppInfo, sizeof(kGetAppInfo), nameBuf);
+    decodePolicyXor(kGetAppInfoSig, sizeof(kGetAppInfoSig), sigBuf);
+    jmethodID method = env->GetMethodID(contextClass, nameBuf, sigBuf);
+    std::memset(nameBuf, 0, sizeof(nameBuf));
+    std::memset(sigBuf, 0, sizeof(sigBuf));
     env->DeleteLocalRef(contextClass);
     if (!method || env->ExceptionCheck()) {
         return false;
@@ -419,7 +488,9 @@ static bool applicationDebuggable(JNIEnv *env, jobject context, bool *debuggable
         return false;
     }
     jclass infoClass = env->GetObjectClass(info);
-    jfieldID flags = infoClass ? env->GetFieldID(infoClass, "flags", "I") : nullptr;
+    decodePolicyXor(kFlagsField, sizeof(kFlagsField), nameBuf);
+    jfieldID flags = infoClass ? env->GetFieldID(infoClass, nameBuf, "I") : nullptr;
+    std::memset(nameBuf, 0, sizeof(nameBuf));
     if (!infoClass || !flags || env->ExceptionCheck()) {
         if (infoClass) env->DeleteLocalRef(infoClass);
         env->DeleteLocalRef(info);
@@ -492,6 +563,12 @@ static void sample(JNIEnv *env, jobject context,
                 packageCreator = nmmpCheckPackageCreator(env);
             }
             recordCheck(&gStartupEnvironment, NMMP_CHECK_PACKAGE_CREATOR, packageCreator);
+            NmmpCheckStatus appEnv;
+            {
+                NMMP_CHECK_TIMER("AppEnvironment");
+                appEnv = nmmpCheckAppEnvironment(env, context, NMMP_VM_PACKAGE_NAME);
+            }
+            recordCheck(&gStartupEnvironment, NMMP_CHECK_APP_ENV, appEnv);
         }
         evidence = gStartupEnvironment;
         NmmpCheckStatus threads;
@@ -535,8 +612,14 @@ static void sample(JNIEnv *env, jobject context,
         if (processValid && traced) evidence.signals |= NMMP_CHECK_TRACER;
         if (javaValid && javaDebugged) evidence.signals |= NMMP_CHECK_JAVA_DEBUG;
         if (gAppDebugValid && gAppDebuggable) evidence.signals |= NMMP_CHECK_APP_DEBUG;
-        NMMP_CHECK_LOG("debug tracer_valid=%d tracer=%d java_valid=%d java=%d app_valid=%d app=%d",
-                       processValid, traced, javaValid, javaDebugged, gAppDebugValid, gAppDebuggable);
+        NmmpCheckStatus idaPort;
+        {
+            NMMP_CHECK_TIMER("ProcNetTcp23946");
+            idaPort = nmmpCheckProcNetTcpPort(23946);
+        }
+        recordCheck(&evidence, NMMP_CHECK_IDA_PORT, idaPort);
+        NMMP_CHECK_LOG("debug tracer_valid=%d tracer=%d java_valid=%d java=%d app_valid=%d app=%d ida=%d",
+                       processValid, traced, javaValid, javaDebugged, gAppDebugValid, gAppDebuggable, (int)idaPort);
     }
 
     // Share one /proc/self/maps and one dl_iterate_phdr snapshot across the entire round.
@@ -582,6 +665,14 @@ static void sample(JNIEnv *env, jobject context,
         recordCheck(&evidence, NMMP_CHECK_MODULE_ORIGINS, origins);
         NMMP_CHECK_LOG("maps valid=%d injected=%d", (evidence.valid & NMMP_CHECK_MAPS) != 0, injected);
     }
+    if (flags & NMMP_POLICY_CHECK_DEBUG) {
+        NmmpCheckStatus artDbg;
+        {
+            NMMP_CHECK_TIMER("ArtDebuggerActive");
+            artDbg = nmmpCheckArtDebuggerActiveWithMaps(mapsReady ? sharedMaps : nullptr);
+        }
+        recordCheck(&evidence, NMMP_CHECK_ART_DEBUGGER, artDbg);
+    }
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
     logEvidence(evidence, flags, !__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE));
 #endif
@@ -624,6 +715,7 @@ static void sample(JNIEnv *env, jobject context,
     static const uint32_t kBlacklistReasons =
             NMMP_REASON_DEBUG
             | NMMP_REASON_INJECTION
+            | NMMP_REASON_CALLER_STACK
             | NMMP_REASON_INTEGRITY
             | NMMP_REASON_ART_ENTRY
             | NMMP_REASON_ART_RUNTIME_MODIFIED;
@@ -849,7 +941,8 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
         reinterpret_cast<uintptr_t>(nmmpVerifyOuterImage),
         reinterpret_cast<uintptr_t>(vmExecuteToken),
         reinterpret_cast<uintptr_t>(vmInterpretReader),
-        reinterpret_cast<uintptr_t>(vmCodecGetSeed)
+        reinterpret_cast<uintptr_t>(vmCodecGetSeed),
+        reinterpret_cast<uintptr_t>(nmmpProtectionPoisonMask)
     };
     uintptr_t protectedEntries[NMMP_ENTRY_GUARD_COUNT];
     for (size_t i = 0; i < NMMP_ENTRY_GUARD_COUNT; ++i) {
@@ -904,10 +997,18 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
     __atomic_store_n(&gClockUnavailable, completed == 0, __ATOMIC_RELEASE);
     __atomic_store_n(&nmmpProtectionEntryGuard.completed, completed, __ATOMIC_RELEASE);
     __atomic_store_n(&nmmpProtectionEntryGuard.baseline, baseline, __ATOMIC_RELEASE);
+    const bool allowed = (!env || !env->ExceptionCheck()) && decision();
+    if (allowed && env) {
+        // Freeze the private shuffled JNI vtable before publishing readiness.
+        (void)getJNIWrapper(env);
+    }
     __atomic_store_n(&gInitialized, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&nmmpProtectionEntryGuard.ready, 1, __ATOMIC_RELEASE);
-    NMMP_CHECK_LOG("startup interval_ms=5000 allowed=%d", decision());
-    return (!env || !env->ExceptionCheck()) && decision();
+    if (allowed && (nmmpProtectionPolicyFlags() & NMMP_POLICY_ENFORCE)) {
+        nmmpStartProcMemWatcher(nmmpProtectionMarkIntegrityFailure);
+    }
+    NMMP_CHECK_LOG("startup interval_ms=5000 allowed=%d", allowed);
+    return allowed;
 }
 
 extern "C" bool nmmpProtectionAllowCall(JNIEnv *env) {
@@ -948,6 +1049,7 @@ extern "C" void nmmpProtectionMarkIntegrityFailure(void) {
 }
 
 extern "C" void nmmpProtectionPolicyShutdown(void) {
+    nmmpStopProcMemWatcher();
     pthread_mutex_lock(&gWorkerMutex);
     if (!gWorkerRunning || gWorkerStopping) {
         pthread_mutex_unlock(&gWorkerMutex);
@@ -991,4 +1093,24 @@ extern "C" uint32_t nmmpProtectionLastReasons(void) {
     const uint32_t clockReason = state != NMMP_PROTECTION_INTEGRITY_FAILURE
             && __atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE) ? NMMP_REASON_CLOCK_UNAVAILABLE : 0;
     return reasons | clockReason;
+}
+
+extern "C" uint64_t nmmpProtectionPoisonMask(void) {
+    if (!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&nmmpProtectionEntryGuard.failed, __ATOMIC_ACQUIRE) || !integrityLatchReady()) {
+        return UINT64_C(0x9e3779b97f4a7c15);
+    }
+    NmmpProtectionState state;
+    uint32_t reasons;
+    if (!loadDecision(&state, &reasons)) {
+        return UINT64_C(0x517cc1b727220a95);
+    }
+    const uint32_t flags = nmmpProtectionPolicyFlags();
+    if (state == NMMP_PROTECTION_INTEGRITY_FAILURE
+            || ((flags & NMMP_POLICY_ENFORCE) && state == NMMP_PROTECTION_SUSPICIOUS)) {
+        const uint64_t mask = UINT64_C(0x9e3779b97f4a7c15) ^ (static_cast<uint64_t>(reasons) << 17U)
+                ^ UINT64_C(0x517cc1b727220a95);
+        return mask ? mask : UINT64_C(0x9e3779b97f4a7c15);
+    }
+    return 0;
 }

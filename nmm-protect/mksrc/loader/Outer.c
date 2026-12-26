@@ -12,6 +12,9 @@
 #include <android/api-level.h>
 #include <string.h>
 #include <time.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <asm/unistd.h>
+#endif
 
 extern const unsigned char nmmp_payload[];
 extern const size_t nmmp_payload_size;
@@ -21,13 +24,30 @@ static NmmpModule *module;
 static NmmpHostV1 host;
 typedef struct { JavaVM *vm; void *reserved; } LoadArguments;
 
-#if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
 static uint64_t nanos(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    uint64_t cnt = 0;
+    uint64_t freq = 0;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(cnt));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq != 0) {
+        const uint64_t ns = (uint64_t)(((unsigned __int128)cnt * UINT64_C(1000000000)) / freq);
+        return ns ? ns : UINT64_C(1);
+    }
+    struct timespec ts = {0, 0};
+    register long x0 __asm__("x0") = CLOCK_MONOTONIC;
+    register long x1 __asm__("x1") = (long)&ts;
+    register long x8 __asm__("x8") = __NR_clock_gettime;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+    if (x0 != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#else
     struct timespec time;
-    clock_gettime(CLOCK_MONOTONIC, &time);
-    return (uint64_t)time.tv_sec * UINT64_C(1000000000) + time.tv_nsec;
-}
+    return clock_gettime(CLOCK_MONOTONIC, &time) == 0
+            ? (uint64_t)time.tv_sec * UINT64_C(1000000000) + (uint64_t)time.tv_nsec
+            : 0;
 #endif
+}
 
 static int initialize(void *opaque) {
     LoadArguments *args = opaque;
@@ -37,13 +57,18 @@ static int initialize(void *opaque) {
     if ((*args->vm)->GetEnv(args->vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return -1;
     uint8_t key[32] = {0}, *decoded = NULL;
     size_t decoded_size = 0;
-#if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
-    uint64_t start = nanos();
-#endif
     int error = -7;
-    if (nmmp_outer_pre_unpack_check() != 0) goto failed;
+    volatile uint64_t guard_live = nmmp_outer_pre_unpack_guard();
+    if (guard_live != NMMP_OUTER_GUARD_PASS_TOKEN) goto failed;
+    uint64_t start = nanos();
     error = -6;
     if (!nmmpRecoverStage0(nmmp_stage0_programs, nmmp_build_id, key)) goto failed;
+    /* Re-read volatile guard_live so the compiler cannot fold guard_delta to 0
+       after the branch; NOPing the branch or forcing guard=0 corrupts key. */
+    const uint64_t guard_delta = guard_live ^ NMMP_OUTER_GUARD_PASS_TOKEN;
+    for (size_t i = 0; i < sizeof(key); ++i) {
+        key[i] ^= (uint8_t)(guard_delta >> ((i & 7u) * 8u));
+    }
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
     uint64_t recovered = nanos();
 #endif
@@ -57,8 +82,14 @@ static int initialize(void *opaque) {
     nmmp_free_secret(decoded, decoded_size);
     decoded = NULL;
     if (error) goto failed;
-#if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
     uint64_t mapped = nanos();
+#if defined(NMMP_PROTECTION_POLICY_FLAGS) && ((NMMP_PROTECTION_POLICY_FLAGS) & 1u)
+    /* Pure in-memory Stage0 + ChaCha20 unpack + private ELF map completes in <50ms.
+       Exceeding 4s indicates single-stepping or heavy instrumentation (e.g. Stalker). */
+    if (start && mapped >= start && (mapped - start) > UINT64_C(4000000000)) {
+        error = -8;
+        goto failed;
+    }
 #endif
     host.abi_version = NMMP_PRIVATE_BOOTSTRAP_ABI;
     host.struct_size = sizeof(host);

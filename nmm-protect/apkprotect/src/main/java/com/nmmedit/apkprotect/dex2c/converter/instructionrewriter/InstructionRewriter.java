@@ -62,27 +62,46 @@ public abstract class InstructionRewriter {
      */
     public abstract int replaceOpcode(Opcode opcode);
 
+    /**
+     * Instruction-level opcode selection (allows polymorphic equivalent aliases per occurrence).
+     */
+    protected int replaceOpcodeForInstruction(Opcode opcode) {
+        return replaceOpcode(opcode);
+    }
+
     //得到处理后的opcode列表
     @Nonnull
     protected abstract List<Opcode> getOpcodeList();
 
     //opcode替换之后,需要修改c头文件之类
     public final void generateConfig(Writer opcodeWriter, Writer gotoTableWriter) throws IOException {
+        generateConfig(opcodeWriter, gotoTableWriter, 0);
+    }
+
+    public final void generateConfig(Writer opcodeWriter, Writer gotoTableWriter, int dispatchIdxMask) throws IOException {
         final List<Opcode> opcodeList = getOpcodeList();
+        final int mask = dispatchIdxMask & 0xff;
         for (int i = 0; i < opcodeList.size(); i++) {
             final Opcode opcode = opcodeList.get(i);
             if (opcode != null) {
                 final String opName = opcode.name.replace('-', '_').replace('/', '_').toUpperCase();
                 opcodeWriter.write(String.format("    OP_%s     = 0x%x,\n", opName, i));
-                gotoTableWriter.write(String.format(
-                        "    H(OP_%s),                                                            \\\\\n", opName));
             } else {
                 final String opName = String.format("OP_UNUSED_%02x", i).toUpperCase();
                 opcodeWriter.write(String.format("    %s     = 0x%02x,\n", opName, i));
-
+            }
+        }
+        for (int slot = 0; slot < opcodeList.size(); slot++) {
+            final int opIndex = slot ^ mask;
+            final Opcode opcode = opcodeList.get(opIndex);
+            if (opcode != null) {
+                final String opName = opcode.name.replace('-', '_').replace('/', '_').toUpperCase();
+                gotoTableWriter.write(String.format(
+                        "    H(OP_%s),                                                            \\\\\n", opName));
+            } else {
+                final String opName = String.format("OP_UNUSED_%02x", opIndex).toUpperCase();
                 gotoTableWriter.write(String.format(
                         "    H(%s),                                                            \\\\\n", opName));
-
             }
         }
     }
@@ -342,7 +361,7 @@ public abstract class InstructionRewriter {
         if (value > 0xff) {
             return value;
         }
-        return (short) replaceOpcode(opcode);
+        return (short) replaceOpcodeForInstruction(opcode);
     }
 
     public void write(@Nonnull DexDataWriter writer,

@@ -60,7 +60,13 @@ long nmmpRawRead(int fd, void *buffer, size_t size) {
     position += count;
     return static_cast<long>(count);
 }
+static bool spoofStatusMmap = false;
+long nmmpRawMmap(void *, size_t, int, int, int fd, int64_t) {
+    return (fd == 43 && spoofStatusMmap) ? 0x10000L : -ENODEV;
+}
+long nmmpRawMunmap(void *, size_t) { return 0; }
 long nmmpRawClose(int) { return 0; }
+extern "C" const JNIWrapper *getJNIWrapper(JNIEnv *) { return nullptr; }
 static uint32_t policyFlags = NMMP_POLICY_CHECK_MAPS;
 static NmmpNativeIntegrityResult nativeResult = NMMP_NATIVE_MATCH;
 static unsigned nativeChecks;
@@ -82,9 +88,15 @@ NmmpNativeIntegrityResult nmmpVerifyOuterImageShard(uint32_t) { return NMMP_NATI
 static NmmpNativeIntegrityResult artResult = NMMP_NATIVE_NOT_APPLICABLE;
 static ArtIntegrityResult artRuntimeResult = ArtIntegrityResult::NORMAL;
 static NmmpCheckStatus jniTableResult = NMMP_CHECK_NOT_APPLICABLE;
+static NmmpCheckStatus artDebuggerResult = NMMP_CHECK_NOT_APPLICABLE;
+static NmmpCheckStatus idaPortResult = NMMP_CHECK_NOT_APPLICABLE;
+static NmmpCheckStatus appEnvResult = NMMP_CHECK_NOT_APPLICABLE;
 ArtRuntimeReport nmmpCheckArtRuntimeIntegrity() { return {artRuntimeResult, 3, 0, 0}; }
 ArtRuntimeReport nmmpCheckArtRuntimeIntegrityWithMaps(const NmmpMapsSnapshot *) {
     return nmmpCheckArtRuntimeIntegrity();
+}
+NmmpCheckStatus nmmpCheckArtDebuggerActiveWithMaps(const NmmpMapsSnapshot *) {
+    return artDebuggerResult;
 }
 NmmpCheckStatus nmmpCheckJniTableIntegrity(JNIEnv *, const NmmpMapsSnapshot *, const NmmpLoadedModules *) {
     return jniTableResult;
@@ -122,17 +134,25 @@ static unsigned stackChecks;
 static NmmpCheckStatus stackResult = NMMP_CHECK_NOT_APPLICABLE;
 NmmpCheckStatus nmmpCheckFrameworkClasses(JNIEnv *, jobject) { return NMMP_CHECK_NOT_APPLICABLE; }
 NmmpCheckStatus nmmpCheckPackageCreator(JNIEnv *) { return NMMP_CHECK_NOT_APPLICABLE; }
+NmmpCheckStatus nmmpCheckAppEnvironment(JNIEnv *, jobject, const char *) { return appEnvResult; }
 NmmpCheckStatus nmmpCheckFrameworkStack(JNIEnv *) { ++stackChecks; return stackResult; }
 NmmpCheckStatus nmmpCheckModuleOrigins(const NmmpMapsSnapshot *) { return NMMP_CHECK_NOT_APPLICABLE; }
 NmmpCheckStatus nmmpCheckModuleOriginsWithModules(const NmmpMapsSnapshot *maps, const NmmpLoadedModules *) {
     return nmmpCheckModuleOrigins(maps);
 }
-NmmpCheckStatus nmmpCheckThreadNames() { ++environmentChecks; return NMMP_CHECK_SIGNAL; }
+static NmmpCheckStatus threadNamesResult = NMMP_CHECK_SIGNAL;
+NmmpCheckStatus nmmpCheckThreadNames() { ++environmentChecks; return threadNamesResult; }
 NmmpCheckStatus nmmpProbeLoopbackPort(uint16_t port) {
     ++environmentChecks;
     if (port != 27042 && port != 27043) std::abort();
     return NMMP_CHECK_NOT_APPLICABLE;
 }
+NmmpCheckStatus nmmpCheckProcNetTcpPort(uint16_t port) {
+    if (port != 23946) std::abort();
+    return idaPortResult;
+}
+void nmmpStartProcMemWatcher(void (*)(void)) {}
+void nmmpStopProcMemWatcher(void) {}
 extern "C" uint32_t nmmpProtectionPolicyFlags(void) { return policyFlags; }
 extern "C" uint32_t nmmpProtectionRecheckMillis(void) { return 5000; }
 static void check(bool value) { if (!value) std::abort(); }
@@ -448,11 +468,19 @@ int main(int argc, char **argv) {
     } else if (!std::strcmp(argv[1], "environment-startup")) {
         policyFlags = NMMP_POLICY_CHECK_ENVIRONMENT | NMMP_POLICY_ENFORCE;
         check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
-        check(nmmpProtectionLastReasons() == NMMP_REASON_ENVIRONMENT && environmentChecks == 3);
+        check(nmmpProtectionLastReasons() == NMMP_REASON_INJECTION && environmentChecks == 3);
+        check(markerPresent);
         check(nativeChecks == 1);
         testNow += UINT64_C(20000000000);
         check(!allowCallWait(nullptr));
         check(environmentChecks == 6 && nativeChecks == 2);
+    } else if (!std::strcmp(argv[1], "app-env-no-brick")) {
+        threadNamesResult = NMMP_CHECK_PASS;
+        appEnvResult = NMMP_CHECK_SIGNAL;
+        policyFlags = NMMP_POLICY_CHECK_ENVIRONMENT | NMMP_POLICY_ENFORCE;
+        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() == NMMP_REASON_ENVIRONMENT);
+        check(!markerPresent);
     } else if (!std::strcmp(argv[1], "art-diagnostic")) {
         artResult = NMMP_NATIVE_MISMATCH;
         policyFlags |= NMMP_POLICY_ENFORCE;
@@ -551,6 +579,28 @@ int main(int argc, char **argv) {
         check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
         check(nmmpProtectionLastReasons() & NMMP_REASON_ART_ENTRY);
         check(markerPresent);
+        check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "status-mmap-spoof")) {
+        policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
+        spoofStatusMmap = true;
+        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_DEBUG);
+        check(markerPresent);
+        check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "ida-port-blacklist")) {
+        policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
+        idaPortResult = NMMP_CHECK_SIGNAL;
+        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_DEBUG);
+        check(markerPresent);
+        check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "art-debugger-blacklist")) {
+        policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
+        artDebuggerResult = NMMP_CHECK_SIGNAL;
+        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_DEBUG);
+        check(markerPresent);
+        check(nmmpProtectionPoisonMask() != 0);
     } else {
         return 2;
     }

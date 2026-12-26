@@ -322,11 +322,14 @@ enum Opcode {
 };
 
 /*
- * Macro used to generate a computed goto table for use in implementing
- * an interpreter in C.
+ * Macro used to generate an index-scrambled relative-offset computed goto table.
+ * Emits pure .rodata 32-bit signed offsets (zero runtime relocations, no flat pointer array).
  */
+#ifndef NMMP_DISPATCH_IDX_MASK
+#define NMMP_DISPATCH_IDX_MASK 0u
+#endif
 #define DEFINE_GOTO_TABLE(_name) \
-    static const void* _name[kNumPackedOpcodes] = {                      \
+    static const int32_t _name[kNumPackedOpcodes] = {                      \
     H(OP_NOP),                                                            \
     H(OP_MOVE),                                                            \
     H(OP_MOVE_FROM16),                                                            \

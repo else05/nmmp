@@ -10,6 +10,45 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <asm/unistd.h>
+static inline void *nmmp_loader_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x2 __asm__("x2") = prot;
+    register long x3 __asm__("x3") = flags;
+    register long x4 __asm__("x4") = fd;
+    register long x5 __asm__("x5") = off;
+    register long x8 __asm__("x8") = __NR_mmap;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
+    return (unsigned long)x0 >= (unsigned long)-4095L ? MAP_FAILED : (void *)x0;
+}
+static inline int nmmp_loader_mprotect(void *addr, size_t len, int prot) {
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x2 __asm__("x2") = prot;
+    register long x8 __asm__("x8") = __NR_mprotect;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return (unsigned long)x0 >= (unsigned long)-4095L ? -1 : 0;
+}
+static inline int nmmp_loader_munmap(void *addr, size_t len) {
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x8 __asm__("x8") = __NR_munmap;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+    return (unsigned long)x0 >= (unsigned long)-4095L ? -1 : 0;
+}
+#else
+static inline void *nmmp_loader_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
+    return mmap(addr, len, prot, flags, fd, off);
+}
+static inline int nmmp_loader_mprotect(void *addr, size_t len, int prot) {
+    return mprotect(addr, len, prot);
+}
+static inline int nmmp_loader_munmap(void *addr, size_t len) {
+    return munmap(addr, len);
+}
+#endif
 
 #define MAX_LOADS NMMP_PRIVATE_MAX_SEGMENTS
 #define MAX_BLOCKS 4
@@ -418,7 +457,7 @@ static int page_flags(const Content *c, uint64_t addr) {
 
 void nmmp_discard_image(NmmpModule *m) {
     if (!m || m->constructing) return;
-    if (m->mapping) munmap(m->mapping, m->size);
+    if (m->mapping) nmmp_loader_munmap(m->mapping, m->size);
     for (uint32_t i = m->dependency_count; i; --i) dlclose(m->dependencies[i - 1]);
     free(m);
 }
@@ -459,7 +498,7 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
     DepIdentityCache *dep_cache = calloc(1, sizeof(*dep_cache));
     if (!m || !resolved || !dep_cache) { free(m); free(resolved); free(dep_cache); return -2; }
     m->size = (size_t)(c.high - c.low);
-    void *mapping = mmap(NULL, m->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *mapping = nmmp_loader_mmap(NULL, m->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) goto failed;
     m->mapping = mapping;
     if ((uintptr_t)mapping < c.low) goto failed;
@@ -473,7 +512,7 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         uint64_t run_start = addr;
         addr += c.page;
         while (addr < c.high && page_flags(&c, addr)) addr += c.page;
-        if (mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), PROT_READ | PROT_WRITE)) goto failed;
+        if (nmmp_loader_mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), PROT_READ | PROT_WRITE)) goto failed;
     }
     for (uint32_t i = 0; i < c.nseg; ++i) {
         const Segment *s = &c.segments[i];
@@ -585,7 +624,7 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
             if (next_prot != run_prot) break;
             addr += c.page;
         }
-        if (mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), run_prot)) goto failed;
+        if (nmmp_loader_mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), run_prot)) goto failed;
     }
     free(dep_cache);
     free(resolved);

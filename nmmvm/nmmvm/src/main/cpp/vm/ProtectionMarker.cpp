@@ -10,6 +10,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -49,6 +52,19 @@ static const volatile uint8_t kDerivationDomain[] = {
         0xcb, 0xc8, 0xc8, 0xd5, 0x88, 0xc4, 0xc1, 0x88,
         0xc9, 0xc4, 0xd1, 0xc6, 0xcd, 0x88, 0x95, 0x94
 };
+#if defined(__ANDROID__)
+// XOR 0xa5: "ro.boot.serialno", "ro.serialno", "unknown"
+static const volatile uint8_t kPropBootSerial[] = {
+        0xd7, 0xca, 0x8b, 0xc7, 0xca, 0xca, 0xd1, 0x8b,
+        0xd6, 0xc0, 0xd7, 0xcc, 0xc4, 0xc9, 0xcb, 0xca
+};
+static const volatile uint8_t kPropSerial[] = {
+        0xd7, 0xca, 0x8b, 0xd6, 0xc0, 0xd7, 0xcc, 0xc4, 0xc9, 0xcb, 0xca
+};
+static const volatile uint8_t kUnknownSerial[] = {
+        0xd0, 0xcb, 0xce, 0xcb, 0xca, 0xd2, 0xcb
+};
+#endif
 
 struct MarkerPaths {
     char primary[kPathCapacity];
@@ -123,7 +139,9 @@ static bool validInputs(const char *root, const char *packageName,
     return true;
 }
 
-static void deriveName(const char *packageName, size_t packageLength, uint8_t digest[32]) {
+static void deriveName(const char *packageName, size_t packageLength,
+                       const char *deviceSalt, size_t deviceSaltLength,
+                       uint8_t digest[32]) {
     uint8_t domain[sizeof(kDerivationDomain)];
     for (size_t i = 0; i < sizeof(domain); ++i) {
         domain[i] = static_cast<uint8_t>(kDerivationDomain[i] ^ kMask);
@@ -132,9 +150,53 @@ static void deriveName(const char *packageName, size_t packageLength, uint8_t di
     nmmpSha256Init(&hash);
     nmmpSha256Update(&hash, reinterpret_cast<const uint8_t *>(packageName), packageLength);
     nmmpSha256Update(&hash, domain, sizeof(domain));
+    if (deviceSalt && deviceSaltLength) {
+        const uint8_t sep = ':';
+        nmmpSha256Update(&hash, &sep, 1);
+        nmmpSha256Update(&hash, reinterpret_cast<const uint8_t *>(deviceSalt), deviceSaltLength);
+    }
     nmmpSha256Final(&hash, digest);
     memset(domain, 0, sizeof(domain));
 }
+
+#if defined(__ANDROID__)
+static bool isUnknownSerial(const char *value, size_t length) {
+    if (length != sizeof(kUnknownSerial)) return false;
+    for (size_t i = 0; i < length; ++i) {
+        char c = value[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        if ((static_cast<uint8_t>(c) ^ kMask) != kUnknownSerial[i]) return false;
+    }
+    return true;
+}
+
+static size_t readDeviceSalt(char *out, size_t capacity) {
+    if (!out || capacity < 2) return 0;
+    out[0] = '\0';
+    struct EncProp { const volatile uint8_t *bytes; size_t size; };
+    static const EncProp props[] = {
+            {kPropBootSerial, sizeof(kPropBootSerial)},
+            {kPropSerial, sizeof(kPropSerial)}
+    };
+    char key[24];
+    char propVal[PROP_VALUE_MAX + 1];
+    for (const auto &prop : props) {
+        for (size_t i = 0; i < prop.size; ++i) key[i] = static_cast<char>(prop.bytes[i] ^ kMask);
+        key[prop.size] = '\0';
+        memset(propVal, 0, sizeof(propVal));
+        const int len = __system_property_get(key, propVal);
+        memset(key, 0, sizeof(key));
+        if (len > 0 && static_cast<size_t>(len) < capacity
+                && !isUnknownSerial(propVal, static_cast<size_t>(len))) {
+            memcpy(out, propVal, static_cast<size_t>(len) + 1);
+            memset(propVal, 0, sizeof(propVal));
+            return static_cast<size_t>(len);
+        }
+        memset(propVal, 0, sizeof(propVal));
+    }
+    return 0;
+}
+#endif
 
 static bool appendDerivedLeaf(PathBuilder *path, const uint8_t digest[32]) {
     return path->append('/') && path->append('.') && path->appendHex(digest, 8)
@@ -142,13 +204,15 @@ static bool appendDerivedLeaf(PathBuilder *path, const uint8_t digest[32]) {
 }
 
 static bool buildPaths(const char *root, const char *internalRoot,
-                       const char *packageName, MarkerPaths *paths) {
+                       const char *packageName, const char *deviceSalt,
+                       MarkerPaths *paths) {
     size_t rootLength;
     size_t packageLength;
     if (!paths || !validInputs(root, packageName, &rootLength, &packageLength)) return false;
 
+    const size_t saltLength = (deviceSalt && deviceSalt[0]) ? boundedLength(deviceSalt, 128) : 0;
     uint8_t digest[32];
-    deriveName(packageName, packageLength, digest);
+    deriveName(packageName, packageLength, deviceSalt, saltLength, digest);
 
     PathBuilder primary(paths->primary, sizeof(paths->primary));
     PathBuilder fallback(paths->fallback, sizeof(paths->fallback));
@@ -181,9 +245,8 @@ static bool buildPaths(const char *root, const char *internalRoot,
     return ok;
 }
 
-static bool buildProductionPaths(MarkerPaths *paths) {
-    char root[sizeof(kStorageRoot) + 1];
-    char internalRoot[sizeof(kInternalStorageRoot) + 1];
+static void decodeStorageRoots(char root[sizeof(kStorageRoot) + 1],
+                               char internalRoot[sizeof(kInternalStorageRoot) + 1]) {
     for (size_t i = 0; i < sizeof(kStorageRoot); ++i) {
         root[i] = static_cast<char>(kStorageRoot[i] ^ kMask);
     }
@@ -192,10 +255,6 @@ static bool buildProductionPaths(MarkerPaths *paths) {
         internalRoot[i] = static_cast<char>(kInternalStorageRoot[i] ^ kMask);
     }
     internalRoot[sizeof(kInternalStorageRoot)] = '\0';
-    const bool result = buildPaths(root, internalRoot, NMMP_VM_PACKAGE_NAME, paths);
-    memset(root, 0, sizeof(root));
-    memset(internalRoot, 0, sizeof(internalRoot));
-    return result;
 }
 
 static bool regularFile(const char *path) {
@@ -319,40 +378,76 @@ static bool present(const MarkerPaths &paths) {
             || regularFile(paths.internal);
 }
 
-static bool persist(const char *root, const char *internalRoot, const char *packageName) {
+static bool persistPaths(MarkerPaths *paths, size_t rootLength) {
+    const bool wroteExternal = persistOne(paths->primary, rootLength)
+            || persistOne(paths->fallback, rootLength);
+    // Also persist inside app-private storage so permanent blacklisting succeeds even when
+    // external storage permission is not granted at cold start, and survives external wipes.
+    const bool wroteInternal = paths->internal[0]
+            && persistOne(paths->internal, paths->internalEnsureRootLength);
+    return wroteExternal || wroteInternal;
+}
+
+static bool persist(const char *root, const char *internalRoot,
+                    const char *packageName, const char *deviceSalt) {
     MarkerPaths paths = {};
     size_t rootLength;
     size_t packageLength;
     if (!validInputs(root, packageName, &rootLength, &packageLength)
-            || !buildPaths(root, internalRoot, packageName, &paths)) return false;
-    const bool wroteExternal = persistOne(paths.primary, rootLength)
-            || persistOne(paths.fallback, rootLength);
-    // Also persist inside app-private storage so permanent blacklisting succeeds even when
-    // external storage permission is not granted at cold start, and survives external wipes.
-    const bool wroteInternal = paths.internal[0]
-            && persistOne(paths.internal, paths.internalEnsureRootLength);
-    return wroteExternal || wroteInternal;
+            || !buildPaths(root, internalRoot, packageName, deviceSalt, &paths)) return false;
+    return persistPaths(&paths, rootLength);
+}
+
+static bool presentAndSelfHeal(const char *root, const char *internalRoot,
+                               const char *packageName, const char *deviceSalt) {
+    size_t rootLength;
+    size_t packageLength;
+    if (!validInputs(root, packageName, &rootLength, &packageLength)) return false;
+    MarkerPaths activePaths = {};
+    if (!buildPaths(root, internalRoot, packageName, deviceSalt, &activePaths)) return false;
+    bool found = present(activePaths);
+    if (!found && deviceSalt && deviceSalt[0]) {
+        MarkerPaths legacyPaths = {};
+        if (buildPaths(root, internalRoot, packageName, nullptr, &legacyPaths)) {
+            found = present(legacyPaths);
+        }
+    }
+    if (found) {
+        // Self-heal: if any surviving marker copy is found, resurrect any deleted copies.
+        (void)persistPaths(&activePaths, rootLength);
+    }
+    return found;
 }
 
 }  // namespace
 
 bool nmmpProtectionMarkerPresent() {
-    MarkerPaths paths = {};
-    return buildProductionPaths(&paths) && present(paths);
+    char root[sizeof(kStorageRoot) + 1];
+    char internalRoot[sizeof(kInternalStorageRoot) + 1];
+    decodeStorageRoots(root, internalRoot);
+    char deviceSalt[128] = {};
+#if defined(__ANDROID__)
+    (void)readDeviceSalt(deviceSalt, sizeof(deviceSalt));
+#endif
+    const bool result = presentAndSelfHeal(
+            root, internalRoot, NMMP_VM_PACKAGE_NAME, deviceSalt[0] ? deviceSalt : nullptr);
+    memset(deviceSalt, 0, sizeof(deviceSalt));
+    memset(root, 0, sizeof(root));
+    memset(internalRoot, 0, sizeof(internalRoot));
+    return result;
 }
 
 bool nmmpProtectionMarkerPersist() {
     char root[sizeof(kStorageRoot) + 1];
     char internalRoot[sizeof(kInternalStorageRoot) + 1];
-    for (size_t i = 0; i < sizeof(kStorageRoot); ++i) {
-        root[i] = static_cast<char>(kStorageRoot[i] ^ kMask);
-    }
-    root[sizeof(kStorageRoot)] = '\0';
-    for (size_t i = 0; i < sizeof(kInternalStorageRoot); ++i) {
-        internalRoot[i] = static_cast<char>(kInternalStorageRoot[i] ^ kMask);
-    }
-    internalRoot[sizeof(kInternalStorageRoot)] = '\0';
-    const bool result = persist(root, internalRoot, NMMP_VM_PACKAGE_NAME);
+    decodeStorageRoots(root, internalRoot);
+    char deviceSalt[128] = {};
+#if defined(__ANDROID__)
+    (void)readDeviceSalt(deviceSalt, sizeof(deviceSalt));
+#endif
+    const bool result = persist(
+            root, internalRoot, NMMP_VM_PACKAGE_NAME, deviceSalt[0] ? deviceSalt : nullptr);
+    memset(deviceSalt, 0, sizeof(deviceSalt));
     memset(root, 0, sizeof(root));
     memset(internalRoot, 0, sizeof(internalRoot));
     return result;
@@ -366,7 +461,7 @@ bool nmmpProtectionMarkerBuildPathsForTest(const char *root,
                                            char *fallback,
                                            size_t fallbackCapacity) {
     MarkerPaths paths = {};
-    if (!primary || !fallback || !buildPaths(root, nullptr, packageName, &paths)) return false;
+    if (!primary || !fallback || !buildPaths(root, nullptr, packageName, nullptr, &paths)) return false;
     const size_t primaryLength = strlen(paths.primary);
     const size_t fallbackLength = strlen(paths.fallback);
     if (primaryLength + 1 > primaryCapacity || fallbackLength + 1 > fallbackCapacity) return false;
@@ -377,23 +472,36 @@ bool nmmpProtectionMarkerBuildPathsForTest(const char *root,
 
 bool nmmpProtectionMarkerPresentForTest(const char *root, const char *packageName) {
     MarkerPaths paths = {};
-    return buildPaths(root, nullptr, packageName, &paths) && present(paths);
+    return buildPaths(root, nullptr, packageName, nullptr, &paths) && present(paths);
 }
 
 bool nmmpProtectionMarkerPersistForTest(const char *root, const char *packageName) {
-    return persist(root, nullptr, packageName);
+    return persist(root, nullptr, packageName, nullptr);
 }
 
 bool nmmpProtectionMarkerPresentWithInternalForTest(const char *root,
                                                     const char *internalRoot,
                                                     const char *packageName) {
-    MarkerPaths paths = {};
-    return buildPaths(root, internalRoot, packageName, &paths) && present(paths);
+    return presentAndSelfHeal(root, internalRoot, packageName, nullptr);
 }
 
 bool nmmpProtectionMarkerPersistWithInternalForTest(const char *root,
                                                     const char *internalRoot,
                                                     const char *packageName) {
-    return persist(root, internalRoot, packageName);
+    return persist(root, internalRoot, packageName, nullptr);
+}
+
+bool nmmpProtectionMarkerPresentWithDeviceSaltForTest(const char *root,
+                                                      const char *internalRoot,
+                                                      const char *packageName,
+                                                      const char *deviceSalt) {
+    return presentAndSelfHeal(root, internalRoot, packageName, deviceSalt);
+}
+
+bool nmmpProtectionMarkerPersistWithDeviceSaltForTest(const char *root,
+                                                      const char *internalRoot,
+                                                      const char *packageName,
+                                                      const char *deviceSalt) {
+    return persist(root, internalRoot, packageName, deviceSalt);
 }
 #endif

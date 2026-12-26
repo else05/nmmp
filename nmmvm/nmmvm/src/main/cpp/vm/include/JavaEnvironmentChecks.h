@@ -7,4 +7,6 @@
 NmmpCheckStatus nmmpCheckFrameworkClasses(JNIEnv *env, jobject context);
 NmmpCheckStatus nmmpCheckFrameworkStack(JNIEnv *env);
 NmmpCheckStatus nmmpCheckPackageCreator(JNIEnv *env);
+// Checks ActivityThread.mInstrumentation class/loader and ApplicationInfo.dataDir UID/path consistency.
+NmmpCheckStatus nmmpCheckAppEnvironment(JNIEnv *env, jobject context, const char *expectedPackage);
 #endif

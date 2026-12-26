@@ -66,6 +66,11 @@ static const EncodedArtSymbol kEncodedTrampolines[3] = {
     {kEncodedTramp1, sizeof(kEncodedTramp1)},
     {kEncodedTramp2, sizeof(kEncodedTramp2)}
 };
+// XOR 0x5a: "_ZN3art3Dbg15gDebuggerActiveE"
+static const volatile uint8_t kEncodedDebuggerActive[] = {
+    0x05,0x00,0x14,0x69,0x3b,0x28,0x2e,0x69,0x1e,0x38,0x3d,0x6b,0x6f,0x3d,0x1e,0x3f,
+    0x38,0x2f,0x3d,0x3d,0x3f,0x28,0x1b,0x39,0x2e,0x33,0x2c,0x3f,0x1f
+};
 
 struct TrampolineBaseline {
     bool valid;
@@ -76,22 +81,28 @@ struct TrampolineBaseline {
 struct ArtRuntimeBaselineCache {
     bool initialized;
     TrampolineBaseline points[3];
+    bool debuggerActiveValid;
+    uintptr_t debuggerActiveAddress;
 };
 
 static pthread_mutex_t gArtBaselineLock = PTHREAD_MUTEX_INITIALIZER;
 static ArtRuntimeBaselineCache gArtBaseline = {};
 
-// Single-pass symbol table lookup for all 3 trampoline symbols.
-static void findTrampolineSymbols(const uint8_t *file, size_t size, const Elf64_Ehdr &header,
-                                  Elf64_Sym out[3], bool found[3]) {
+// Single-pass symbol table lookup for all 3 trampoline symbols + gDebuggerActive.
+static void findArtSymbols(const uint8_t *file, size_t size, const Elf64_Ehdr &header,
+                           Elf64_Sym out[3], bool found[3],
+                           Elf64_Sym *dbgSym, bool *dbgFound) {
     for (unsigned k = 0; k < 3; ++k) found[k] = false;
+    *dbgFound = false;
     if (header.e_shentsize != sizeof(Elf64_Shdr) || !header.e_shnum
             || !range(header.e_shoff, uint64_t(header.e_shnum) * sizeof(Elf64_Shdr), size)) return;
     char names[3][40];
     for (unsigned k = 0; k < 3; ++k) {
         decodeXorArt(kEncodedTrampolines[k].bytes, kEncodedTrampolines[k].size, names[k]);
     }
-    unsigned remaining = 3;
+    char dbgName[sizeof(kEncodedDebuggerActive) + 1];
+    decodeXorArt(kEncodedDebuggerActive, sizeof(kEncodedDebuggerActive), dbgName);
+    unsigned remaining = 4;
     for (unsigned i = 0; i < header.e_shnum && remaining; ++i) {
         Elf64_Shdr section;
         memcpy(&section, file + header.e_shoff + i * sizeof(section), sizeof(section));
@@ -104,9 +115,16 @@ static void findTrampolineSymbols(const uint8_t *file, size_t size, const Elf64_
         for (uint64_t offset = 0; offset < section.sh_size && remaining; offset += sizeof(Elf64_Sym)) {
             Elf64_Sym entry;
             memcpy(&entry, file + section.sh_offset + offset, sizeof(entry));
-            if (entry.st_shndx == SHN_UNDEF || entry.st_name >= strings.sh_size || entry.st_size < 32) continue;
+            if (entry.st_shndx == SHN_UNDEF || entry.st_name >= strings.sh_size) continue;
             const char *text = reinterpret_cast<const char *>(file + strings.sh_offset + entry.st_name);
             if (!memchr(text, 0, strings.sh_size - entry.st_name)) continue;
+            if (!*dbgFound && entry.st_size >= 1 && !strcmp(text, dbgName)) {
+                *dbgSym = entry;
+                *dbgFound = true;
+                --remaining;
+                continue;
+            }
+            if (entry.st_size < 32) continue;
             for (unsigned k = 0; k < 3; ++k) {
                 if (!found[k] && !strcmp(text, names[k])) {
                     out[k] = entry;
@@ -118,6 +136,7 @@ static void findTrampolineSymbols(const uint8_t *file, size_t size, const Elf64_
         }
     }
     memset(names, 0, sizeof(names));
+    memset(dbgName, 0, sizeof(dbgName));
 }
 
 static void initBaselineLocked(const NmmpMapsSnapshot *callerMaps) {
@@ -193,7 +212,11 @@ static void initBaselineLocked(const NmmpMapsSnapshot *callerMaps) {
         if (valid) {
             Elf64_Sym syms[3] = {};
             bool found[3] = {};
-            findTrampolineSymbols(file, size, header, syms, found);
+            Elf64_Sym dbgSym = {};
+            bool dbgFound = false;
+            findArtSymbols(file, size, header, syms, found, &dbgSym, &dbgFound);
+            bool haveLoadBias = false;
+            uintptr_t loadBias = 0;
             for (unsigned k = 0; k < 3; ++k) {
                 if (!found[k]) {
                     NMMP_CHECK_LOG("point=%u status=UNSUPPORTED reason=symbol_unavailable", k);
@@ -213,13 +236,42 @@ static void initBaselineLocked(const NmmpMapsSnapshot *callerMaps) {
                                 || mapping.deviceMinor != minor(statbuf.st_dev)
                                 || offset < mapping.offset
                                 || !range(offset - mapping.offset, 32, mapping.end - mapping.start)) continue;
-                        gArtBaseline.points[k].address =
+                        const uintptr_t symAddr =
                                 mapping.start + static_cast<uintptr_t>(offset - mapping.offset);
+                        gArtBaseline.points[k].address = symAddr;
                         memcpy(gArtBaseline.points[k].original, file + offset, 32);
                         gArtBaseline.points[k].valid = true;
+                        if (!haveLoadBias && symAddr >= syms[k].st_value) {
+                            loadBias = symAddr - static_cast<uintptr_t>(syms[k].st_value);
+                            haveLoadBias = true;
+                        }
                         break;
                     }
                     break;
+                }
+            }
+            if (dbgFound && haveLoadBias && dbgSym.st_value <= UINTPTR_MAX - loadBias) {
+                bool inLoad = false;
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto &load = loads[i];
+                    if (dbgSym.st_value >= load.p_vaddr
+                            && dbgSym.st_value - load.p_vaddr < load.p_memsz) {
+                        inLoad = true;
+                        break;
+                    }
+                }
+                if (inLoad) {
+                    const uintptr_t dbgAddr = loadBias + static_cast<uintptr_t>(dbgSym.st_value);
+                    const auto *owner = nmmpFindMapping(maps, dbgAddr);
+                    if (owner && (owner->permissions & NMMP_MAP_READ)) {
+                        const char *ownerName = nmmpMappingName(maps, owner);
+                        // .data is backed by libart.so; .bss may span into an anonymous rw-p VMA.
+                        if (!strcmp(ownerName, libArtPath) || ownerName[0] == '\0'
+                                || !strcmp(ownerName, "[anon:.bss]")) {
+                            gArtBaseline.debuggerActiveAddress = dbgAddr;
+                            gArtBaseline.debuggerActiveValid = true;
+                        }
+                    }
                 }
             }
         }
@@ -337,4 +389,35 @@ ArtRuntimeReport nmmpCheckArtRuntimeIntegrityWithMaps(const NmmpMapsSnapshot *ca
 
 ArtRuntimeReport nmmpCheckArtRuntimeIntegrity() {
     return nmmpCheckArtRuntimeIntegrityWithMaps(nullptr);
+}
+
+NmmpCheckStatus nmmpCheckArtDebuggerActiveWithMaps(const NmmpMapsSnapshot *callerMaps) {
+#if !defined(__ANDROID__) || !defined(__aarch64__)
+    (void)callerMaps;
+    return NMMP_CHECK_NOT_APPLICABLE;
+#else
+    const int api = android_get_device_api_level();
+    if (api != 26 && api != 27) return NMMP_CHECK_NOT_APPLICABLE;
+
+    bool valid = false;
+    uintptr_t address = 0;
+    pthread_mutex_lock(&gArtBaselineLock);
+    if (!gArtBaseline.initialized) {
+        initBaselineLocked(callerMaps);
+    }
+    valid = gArtBaseline.debuggerActiveValid;
+    address = gArtBaseline.debuggerActiveAddress;
+    pthread_mutex_unlock(&gArtBaselineLock);
+
+    if (!valid || !address) return NMMP_CHECK_NOT_APPLICABLE;
+    uint8_t active = 0;
+    struct iovec local = {&active, sizeof(active)};
+    struct iovec remote = {reinterpret_cast<void *>(address), sizeof(active)};
+    ssize_t bytes;
+    unsigned interruptions = 0;
+    do { bytes = nmmpReadSelfMemory(&local, &remote); }
+    while (bytes < 0 && errno == EINTR && ++interruptions <= 64);
+    if (bytes != sizeof(active)) return NMMP_CHECK_UNKNOWN;
+    return active != 0 ? NMMP_CHECK_SIGNAL : NMMP_CHECK_PASS;
+#endif
 }

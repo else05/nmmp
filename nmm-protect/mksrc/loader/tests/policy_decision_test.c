@@ -59,6 +59,10 @@ int main(void) {
     evidence = (NmmpProtectionEvidence){NMMP_CHECK_ENVIRONMENT_ALL, NMMP_CHECK_THREADS | NMMP_CHECK_PORT_PRIMARY, 0};
     decision = nmmpProtectionClassify(NMMP_POLICY_ENFORCE | NMMP_POLICY_CHECK_ENVIRONMENT, evidence);
     check(decision.state == NMMP_PROTECTION_SUSPICIOUS && !allowed(NMMP_POLICY_ENFORCE, decision)
+          && decision.reasons == NMMP_REASON_INJECTION);
+    evidence = (NmmpProtectionEvidence){NMMP_CHECK_ENVIRONMENT_ALL, NMMP_CHECK_APP_ENV, 0};
+    decision = nmmpProtectionClassify(NMMP_POLICY_ENFORCE | NMMP_POLICY_CHECK_ENVIRONMENT, evidence);
+    check(decision.state == NMMP_PROTECTION_SUSPICIOUS && !allowed(NMMP_POLICY_ENFORCE, decision)
           && decision.reasons == NMMP_REASON_ENVIRONMENT);
     check(!nmmpProtectionAllowState(NMMP_POLICY_ENFORCE, decision.state));
     check(!nmmpProtectionAllowState(NMMP_POLICY_ENFORCE, NMMP_PROTECTION_SUSPICIOUS));

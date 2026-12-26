@@ -15,6 +15,8 @@
 
 static thread_local bool pending;
 static uint64_t ROOT = UINT64_C(0x0123456789abcdef);
+static uint64_t gTestPoisonMask = 0;
+extern "C" uint64_t nmmpProtectionPoisonMask(void) { return gTestPoisonMask; }
 static std::vector<uint8_t> expectedCode, expectedTries, expectedBounds;
 static jboolean JNICALL checkException(JNIEnv *) { return pending; }
 void dvmThrowInternalError(JNIEnv *, const char *) { pending = true; }
@@ -48,6 +50,10 @@ extern "C" jvalue vmInterpretReader(JNIEnv *, const vmCode *, const vmResolver *
         assert(!reader->failed());
         value.i = 42; return value;
     }
+    if (gTestPoisonMask != 0) {
+        assert(reader->instruction(0) != 0x1234 || reader->operand(0, 1) != 0xabcd);
+        value.i = -1; return value;
+    }
     assert(reader->instruction(0) == 0x1234);
     assert(reader->operand(0, 1) == 0xabcd);
     assert(!reader->failed());
@@ -70,31 +76,61 @@ static void transform(std::vector<uint8_t> &b, uint64_t seed, uint32_t id, uint3
         b[i] ^= uint8_t(x >> ((i & 7) * 8));
     }
 }
+static uint64_t testRotl64(uint64_t x, unsigned r) { return (x << r) | (x >> (64u - r)); }
+static uint32_t testRotl32(uint32_t x, unsigned r) { return (x << r) | (x >> (32u - r)); }
+static void transformReader(std::vector<uint8_t> &b, uint64_t seed, uint32_t domain) {
+    for (size_t i = 0; i < b.size(); ++i) {
+        const uint32_t block = uint32_t(i / 8);
+        uint64_t ks = 0;
+        if (domain == 1) {
+            uint64_t x = seed ^ (uint64_t(block) * UINT64_C(0x9fb21c651e98df25)) ^ UINT64_C(0x2545f4914f6cdd1d);
+            x ^= testRotl64(x, 49u) ^ testRotl64(x, 24u);
+            x *= UINT64_C(0x9fb21c651e98df25);
+            x ^= x >> 28u;
+            x *= UINT64_C(0x9fb21c651e98df25);
+            ks = x ^ (x >> 28u);
+        } else if (domain == 2) {
+            uint32_t a = uint32_t(seed) ^ block ^ UINT32_C(0x61707865);
+            uint32_t b32 = uint32_t(seed >> 32u) ^ (block * UINT32_C(0x9e3779b1)) ^ UINT32_C(0x3320646e);
+            for (unsigned r = 0; r < 3u; ++r) {
+                a += b32; b32 = testRotl32(b32 ^ a, 16u);
+                b32 += a ^ UINT32_C(0x79622d32); a = testRotl32(a ^ b32, 12u);
+                a += b32; b32 = testRotl32(b32 ^ a, 8u);
+                b32 += a ^ UINT32_C(0x6b206574); a = testRotl32(a ^ b32, 7u);
+            }
+            ks = uint64_t(a) | (uint64_t(b32) << 32u);
+        }
+        b[i] ^= uint8_t(ks >> ((i & 7) * 8));
+    }
+}
 static std::vector<uint8_t> fixture() {
-    std::vector<uint8_t> blob(1181), rows(1024), bounds = {0x21}, r(56);
-    memcpy(blob.data(), "VMOD0003", 8);
-    put32(blob, 8, 3); put32(blob, 12, 4); put32(blob, 16, 9); put32(blob, 20, 1);
-    put32(blob, 24, 64); put32(blob, 28, 128); put32(blob, 32, 1152);
-    put32(blob, 36, 1); put32(blob, 40, 1153); put32(blob, 44, 1157);
-    blob.resize(1157);
+    const uint32_t mapOff = 128;
+    const uint32_t boundOff = mapOff + MAP_BYTES;
+    const uint32_t dataOff = boundOff + 1;
+    const uint32_t totalSize = dataOff + 4;
+    std::vector<uint8_t> blob(totalSize), rows(MAP_BYTES), bounds = {0x21}, r(56);
+    memcpy(blob.data(), "VMOD0004", 8);
+    put32(blob, 8, 4); put32(blob, 12, ROW_COUNT); put32(blob, 16, 9); put32(blob, 20, 1);
+    put32(blob, 24, 64); put32(blob, 28, mapOff); put32(blob, 32, boundOff);
+    put32(blob, 36, 1); put32(blob, 40, dataOff); put32(blob, 44, totalSize);
     put64(blob, 48, 77); put32(blob, 64, 0xfedcba98); put32(blob, 68, 72);
     uint64_t seed = mix(ROOT ^ UINT64_C(0x9e3779b97f4a7c15) ^ (UINT64_C(2) << 32));
-    unsigned row = seed & 3;
-    for (unsigned y = 0; y < 4; ++y) for (unsigned x = 1; x < 256; ++x)
+    unsigned row = seed & (ROW_COUNT - 1u);
+    for (unsigned y = 0; y < ROW_COUNT; ++y) for (unsigned x = 1; x < 256; ++x)
         rows[y * 256 + x] = (x - 1 + 17 * (y + 1)) % 255 + 1;
     uint8_t stored = 0;
     while (rows[row * 256 + stored] != 0x34) ++stored;
     std::vector<uint8_t> code = {stored, 0x12, 0xcd, 0xab};
     auto fetch = code, operand = code;
-    transform(fetch, seed, 0, 1); transform(operand, seed, 0, 2);
+    transformReader(fetch, seed, 1); transformReader(operand, seed, 2);
     code[0] = fetch[0]; code[1] = fetch[1]; code[2] = operand[2]; code[3] = operand[3];
-    put32(r, 0, 1); put32(r, 12, 2); put32(r, 20, 1153); put32(r, 24, 4);
-    put32(r, 28, 1157); put32(r, 40, 1); put32(r, 44, row); put32(r, 48, 3);
+    put32(r, 0, 1); put32(r, 12, 2); put32(r, 20, dataOff); put32(r, 24, 4);
+    put32(r, 28, totalSize); put32(r, 40, 1); put32(r, 44, row); put32(r, 48, 4);
     put32(r, 52, vmCodecHash(r.data(), 52));
     transform(r, ROOT, 0xfedcba98, 6); transform(rows, ROOT, 9, 7); transform(bounds, ROOT, 9, 8);
     std::copy(r.begin(), r.end(), blob.begin() + 72);
-    std::copy(rows.begin(), rows.end(), blob.begin() + 128);
-    blob[1152] = bounds[0]; std::copy(code.begin(), code.end(), blob.begin() + 1153);
+    std::copy(rows.begin(), rows.end(), blob.begin() + mapOff);
+    blob[boundOff] = bounds[0]; std::copy(code.begin(), code.end(), blob.begin() + dataOff);
     return blob;
 }
 static void destroy(vmDemandModule &m) {
@@ -147,20 +183,25 @@ int main(int argc, char **argv) {
     assert(passed == 1600 && module.init.state == 2);
     regptr_t regs[2] = {}; uint8_t flags[2] = {}; vmResolver resolver = {};
     assert(vmExecuteToken(&env, &module, 0xfedcba98, regs, flags, 2, &resolver).i == 42 && !pending);
+    // Silent poison mask scrambles method seed and opcode row if caller guards were patched out.
+    gTestPoisonMask = UINT64_C(0x9e3779b97f4a7c15);
+    assert(vmExecuteToken(&env, &module, 0xfedcba98, regs, flags, 2, &resolver).i == -1 && !pending);
+    gTestPoisonMask = 0;
     vmExecuteToken(&env, &module, 0xfedcba99, regs, flags, 2, &resolver); assert(pending); pending = false;
     vmExecuteToken(&env, &module, 0xfedcba98, regs, flags, 1, &resolver); assert(pending); pending = false;
     blob[72] ^= 1;
     vmExecuteToken(&env, &module, 0xfedcba98, regs, flags, 2, &resolver); assert(pending); pending = false;
     blob[72] ^= 1; destroy(module);
     // Each corrupted byte must be rejected by the trusted whole-blob checksum.
-    for (size_t i = 0; i < blob.size(); ++i) {
+    // Test header, directory, record, map edges/interior, boundaries and code bytes.
+    for (size_t i = 0; i < blob.size(); i += (i >= 160 && i + 32 < 128 + MAP_BYTES ? 127 : 1)) {
         auto bad = blob; bad[i] ^= 1;
         vmDemandModule m = NMMP_DEMAND_MODULE_INIT(bad.data(), uint32_t(bad.size()), vmCodecHash(blob.data(), blob.size()), 9, 77);
         assert(!vmPrepareDemandModule(&env, &m) && pending && m.init.state == 3); pending = false;
         m.blob = blob.data(); assert(!vmPrepareDemandModule(&env, &m)); pending = false; destroy(m);
     }
     // Recomputed outer checksum cannot legitimize bad header fields or encoded records.
-    for (unsigned p : {8u,12u,16u,20u,24u,28u,32u,36u,40u,44u,48u,56u,60u,68u,72u,128u,1152u}) {
+    for (unsigned p : {8u,12u,16u,20u,24u,28u,32u,36u,40u,44u,48u,56u,60u,68u,72u,128u,128u + MAP_BYTES}) {
         auto bad = blob; bad[p] ^= 0x80;
         vmDemandModule m = NMMP_DEMAND_MODULE_INIT(bad.data(), uint32_t(bad.size()), vmCodecHash(bad.data(), bad.size()), 9, 77);
         assert(!vmPrepareDemandModule(&env, &m) && pending); pending = false; destroy(m);

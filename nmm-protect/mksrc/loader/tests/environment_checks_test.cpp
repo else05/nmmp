@@ -34,5 +34,8 @@ int main() {
     check(port != 0 && nmmpProbeLoopbackPort(port) == NMMP_CHECK_PASS);
     check(listen(server, 1) == 0);
     check(nmmpProbeLoopbackPort(port) == NMMP_CHECK_SIGNAL);
+    check(nmmpCheckProcNetTcpPort(0) == NMMP_CHECK_NOT_APPLICABLE);
+    const NmmpCheckStatus tcpStatus = nmmpCheckProcNetTcpPort(port);
+    check(tcpStatus == NMMP_CHECK_SIGNAL || tcpStatus == NMMP_CHECK_NOT_APPLICABLE);
     close(server);
 }

@@ -30,7 +30,7 @@ public class DemandCodecTest {
         assertEquals(seed, DemandCodec.seed(root, 0xfedcba98L, tag, 9, 3));
         byte[] plain = hex(v.get("plain").getAsString()), boundaries = hex(v.get("boundaries").getAsString());
         assertArrayEquals(hex(v.get("code").getAsString()), DemandCodec.transformCode(plain, seed, boundaries));
-        assertArrayEquals(hex(v.get("tries").getAsString()), new MethodCodec(seed).transform(plain, 0, ReaderFormats.TRIES));
+        assertArrayEquals(hex(v.get("tries").getAsString()), DemandCodec.transformDomain(plain, seed, ReaderFormats.TRIES));
         assertNotEquals(seed, DemandCodec.seed(root, 0xfedcba98L, tag, 10, 3));
     }
     @Test public void rejectsJumpIntoOperand() {

@@ -62,11 +62,11 @@ public class DemandModuleTest {
         long tag = DemandCodec.tag("LTest;->m" + id + "(JI)V");
         long seed = DemandCodec.seed(ROOT, id, tag, 9, 3);
         return new DemandCodec.Encoded(DemandCodec.transformCode(plain(), seed, boundaries()),
-                new MethodCodec(seed).transform(new byte[]{0, 1, (byte)0x80, (byte)0xff, 3}, 0, ReaderFormats.TRIES),
+                DemandCodec.transformDomain(new byte[]{0, 1, (byte)0x80, (byte)0xff, 3}, seed, ReaderFormats.TRIES),
                 boundaries(), tag);
     }
 
-    // Independent byte-at-a-time decoder; does not call DemandCodec.transformCode or MethodCodec.transform.
+    // Independent byte-at-a-time decoder for module metadata (RECORD/MAP/DIRECTORY).
     private static byte[] decode(byte[] source, long seed, long id, int domain) {
         byte[] result = source.clone();
         for (int i = 0; i < result.length; ++i) {
@@ -74,6 +74,16 @@ public class DemandModuleTest {
             x = (x ^ (x >>> 30)) * 0xbf58476d1ce4e5b9L;
             x = (x ^ (x >>> 27)) * 0x94d049bb133111ebL;
             x ^= x >>> 31;
+            result[i] ^= (byte)(x >>> ((i & 7) * 8));
+        }
+        return result;
+    }
+
+    // Independent byte-at-a-time decoder for heterogeneous reader domains (1..5).
+    private static byte[] decodeReader(byte[] source, long seed, int domain) {
+        byte[] result = source.clone();
+        for (int i = 0; i < result.length; ++i) {
+            long x = DemandCodec.keyBlock(seed, domain, i / 8);
             result[i] ^= (byte)(x >>> ((i & 7) * 8));
         }
         return result;
@@ -92,12 +102,12 @@ public class DemandModuleTest {
         DemandModule.Built built = module.build();
         byte[] blob = built.blob;
         ByteBuffer h = le(blob);
-        assertEquals("VMOD0003", new String(blob, 0, 8, StandardCharsets.US_ASCII));
-        assertEquals(3, h.getInt(8)); assertEquals(4, h.getInt(12));
+        assertEquals("VMOD0004", new String(blob, 0, 8, StandardCharsets.US_ASCII));
+        assertEquals(4, h.getInt(8)); assertEquals(64, h.getInt(12));
         assertEquals(MODULE, Integer.toUnsignedLong(h.getInt(16)));
         assertEquals(32, h.getInt(20)); assertEquals(64, h.getInt(24));
         assertEquals(64 + 32 * 64, h.getInt(28));
-        assertEquals(h.getInt(28) + 1024, h.getInt(32));
+        assertEquals(h.getInt(28) + DemandModule.MAP_SIZE, h.getInt(32));
         assertEquals(32 * 36, h.getInt(36));
         assertEquals(h.getInt(32) + h.getInt(36), h.getInt(40));
         assertEquals(blob.length, h.getInt(44)); assertEquals(BUILD, h.getLong(48));
@@ -106,7 +116,7 @@ public class DemandModuleTest {
         assertEquals(MODULE, built.moduleId); assertEquals(BUILD, built.buildId);
         byte[] maps = decode(Arrays.copyOfRange(blob, h.getInt(28), h.getInt(32)), ROOT, MODULE, 7);
         byte[] bounds = decode(Arrays.copyOfRange(blob, h.getInt(32), h.getInt(40)), ROOT, MODULE, 8);
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < DemandModule.ROW_COUNT; ++row) {
             Set<Byte> values = new HashSet<>();
             for (int i = 0; i < 256; ++i) values.add(maps[row * 256 + i]);
             assertEquals(256, values.size()); assertEquals(0, maps[row * 256]);
@@ -133,9 +143,9 @@ public class DemandModuleTest {
             assertEquals(ids.get(token).longValue(), id);
             assertEquals(fixture(id).descriptorTag, r.getLong(4));
             assertEquals(9, r.getInt(12)); assertEquals(3, r.getInt(16));
-            assertEquals(3, r.getInt(48)); assertEquals(fnv(record, 52), r.getInt(52));
+            assertEquals(4, r.getInt(48)); assertEquals(fnv(record, 52), r.getInt(52));
             long seed = DemandCodec.seed(ROOT, id, r.getLong(4), 9, 3);
-            int row = r.getInt(44); rows.add(row); assertEquals(seed & 3, row);
+            int row = r.getInt(44); rows.add(row); assertEquals(seed & 63, row);
             byte[] bound = Arrays.copyOfRange(bounds, r.getInt(36), r.getInt(36) + r.getInt(40));
             assertArrayEquals(boundaries(), bound);
             assertEquals(144, r.getInt(24)); assertEquals(5, r.getInt(32));
@@ -144,7 +154,7 @@ public class DemandModuleTest {
             assertNull(boundaryRegions.put(r.getInt(36), r.getInt(40)));
             byte[] code = Arrays.copyOfRange(blob, r.getInt(20), r.getInt(20) + r.getInt(24));
             byte[][] domains = new byte[5][];
-            for (int domain = 1; domain <= 4; ++domain) domains[domain] = decode(code, seed, 0, domain);
+            for (int domain = 1; domain <= 4; ++domain) domains[domain] = decodeReader(code, seed, domain);
             for (int pos = 0; pos < code.length; ++pos) {
                 int kind = (bound[pos / 4] >>> (((pos / 2) & 1) * 4)) & 15;
                 if (kind == 0) kind = 4;
@@ -152,10 +162,10 @@ public class DemandModuleTest {
                 if (kind == 1 && (pos & 1) == 0) code[pos] = maps[row * 256 + (code[pos] & 255)];
             }
             assertArrayEquals(plain(), code);
-            assertArrayEquals(new byte[]{0, 1, (byte)0x80, (byte)0xff, 3}, decode(
-                    Arrays.copyOfRange(blob, r.getInt(28), r.getInt(28) + r.getInt(32)), seed, 0, 5));
+            assertArrayEquals(new byte[]{0, 1, (byte)0x80, (byte)0xff, 3}, decodeReader(
+                    Arrays.copyOfRange(blob, r.getInt(28), r.getInt(28) + r.getInt(32)), seed, 5));
         }
-        assertEquals(4, rows.size()); assertTrue(reordered); assertTrue(highToken);
+        assertTrue(rows.size() >= 16); assertTrue(reordered); assertTrue(highToken);
         int cursor = h.getInt(40);
         for (Map.Entry<Integer, Integer> region : dataRegions.entrySet()) {
             assertEquals(cursor, region.getKey().intValue()); cursor += region.getValue();
@@ -200,9 +210,10 @@ public class DemandModuleTest {
 
     @Test public void emptyModuleHasValidFixedSections() {
         ByteBuffer blob = le(new DemandModule(ROOT, MODULE, BUILD, new Random(1)).build().blob);
+        final int expectedEnd = DemandModule.HEADER_SIZE + DemandModule.MAP_SIZE;
         assertEquals(0, blob.getInt(20)); assertEquals(64, blob.getInt(28));
-        assertEquals(1088, blob.getInt(32)); assertEquals(0, blob.getInt(36));
-        assertEquals(1088, blob.getInt(40)); assertEquals(1088, blob.getInt(44));
+        assertEquals(expectedEnd, blob.getInt(32)); assertEquals(0, blob.getInt(36));
+        assertEquals(expectedEnd, blob.getInt(40)); assertEquals(expectedEnd, blob.getInt(44));
     }
 
     private static DemandModule.Built fixedVector() {
@@ -237,7 +248,7 @@ public class DemandModuleTest {
         long tag = DemandCodec.tag("LModuleVector;->run()V");
         long seed = DemandCodec.seed(0x0123456789abcdefL, 1, tag, 2, 0);
         JsonObject json = new JsonObject();
-        json.addProperty("format", "VMOD0003");
+        json.addProperty("format", "VMOD0004");
         json.addProperty("blob", "module-vector.bin");
         json.addProperty("rootHex", "0123456789abcdef");
         json.addProperty("moduleId", 9);
@@ -249,7 +260,7 @@ public class DemandModuleTest {
         json.addProperty("methodSeedHex", String.format(Locale.ROOT, "%016x", seed));
         json.addProperty("registers", 2);
         json.addProperty("ins", 0);
-        json.addProperty("row", seed & 3);
+        json.addProperty("row", seed & (DemandModule.ROW_COUNT - 1));
         json.addProperty("plainCodeHex", "3412cdab");
         json.addProperty("plainTriesHex", "");
         json.addProperty("boundariesHex", "21");
@@ -291,7 +302,11 @@ public class DemandModuleTest {
             else System.setProperty("nmmp.sensitiveMethodsFile", previousSensitiveMethods);
             Files.deleteIfExists(sensitiveMethods);
         }
-        int wrapperStart = code.indexOf("    bool nmmp_entry_allowed;");
+        assertFalse(code.contains("nmmp_enter_method"));
+        assertFalse(code.contains("nmmp_enter_sensitive"));
+        assertFalse(code.contains("Protected execution unavailable"));
+        assertFalse(code.contains("Sensitive operation unavailable"));
+        int wrapperStart = code.indexOf("    NMMP_CHECK_PROTECTION_ENTRIES_NOW(nmmp_entry_allowed, nmmp_now);");
         int wrapperEnd = code.indexOf("    regptr_t regs[", wrapperStart);
         assertTrue(wrapperStart >= 0 && wrapperEnd > wrapperStart);
         String wrapper = code.substring(wrapperStart, wrapperEnd);

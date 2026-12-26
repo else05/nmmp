@@ -12,11 +12,12 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 
-/** Builds and verifies the VMOD0003 module. All complete decoding is build-time only. */
+/** Builds and verifies the VMOD0004 module (64-row opcode table + heterogeneous reader). */
 public final class DemandModule {
     public static final int HEADER_SIZE = 64;
     public static final int RECORD_SIZE = 56;
-    public static final int MAP_SIZE = 1024;
+    public static final int ROW_COUNT = 64;
+    public static final int MAP_SIZE = ROW_COUNT * 256;
     private final long root, moduleId, buildId;
     private final Random random;
     private final byte[] rows = new byte[MAP_SIZE];
@@ -35,7 +36,7 @@ public final class DemandModule {
         this.moduleId = moduleId;
         this.buildId = buildId;
         this.random = random;
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < ROW_COUNT; ++row) {
             int base = row * 256;
             for (int i = 0; i < 256; ++i) rows[base + i] = (byte)i;
             for (int i = 255; i > 1; --i) {
@@ -84,8 +85,8 @@ public final class DemandModule {
         int dataOff = size(boundaryOff + boundaryBytes);
         byte[] blob = new byte[size(dataOff + dataBytes)];
         ByteBuffer out = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN);
-        out.put("VMOD0003".getBytes(StandardCharsets.US_ASCII));
-        out.putInt(3).putInt(4).putInt((int)moduleId).putInt(entries.size());
+        out.put("VMOD0004".getBytes(StandardCharsets.US_ASCII));
+        out.putInt(4).putInt(ROW_COUNT).putInt((int)moduleId).putInt(entries.size());
         out.putInt(HEADER_SIZE).putInt(mapOff).putInt(boundaryOff).putInt(size(boundaryBytes));
         out.putInt(dataOff).putInt(blob.length).putLong(buildId).putInt(0).putInt(0);
 
@@ -132,7 +133,7 @@ public final class DemandModule {
     private byte[] mapCode(Entry entry, byte[] mapping) {
         byte[] plain = DemandCodec.transformCode(entry.encoded.code, seed(entry), entry.encoded.boundaries);
         byte[] inverse = new byte[256];
-        int base = (int)(seed(entry) & 3) * 256;
+        int base = (int)(seed(entry) & (ROW_COUNT - 1)) * 256;
         for (int stored = 0; stored < 256; ++stored) inverse[mapping[base + stored] & 255] = (byte)stored;
         for (int pc = 0; pc < plain.length / 2; ++pc)
             if (DemandCodec.kind(entry.encoded.boundaries, pc) == ReaderFormats.FETCH)
@@ -147,7 +148,7 @@ public final class DemandModule {
         record.putInt(entry.codeOff).putInt(entry.encoded.code.length);
         record.putInt(entry.triesOff).putInt(entry.encoded.tries.length);
         record.putInt(entry.boundOff).putInt(entry.encoded.boundaries.length);
-        record.putInt((int)(seed(entry) & 3)).putInt(3);
+        record.putInt((int)(seed(entry) & (ROW_COUNT - 1))).putInt(4);
         record.putInt(MethodCodec.hash(Arrays.copyOf(record.array(), 52)));
         return record.array();
     }
@@ -174,10 +175,9 @@ public final class DemandModule {
                     plain[pc * 2] = mapping[r.getInt(44) * 256 + (plain[pc * 2] & 255)];
             byte[] expected = DemandCodec.transformCode(entry.encoded.code, seed(entry), entry.encoded.boundaries);
             byte[] tries = Arrays.copyOfRange(blob, r.getInt(28), r.getInt(28) + r.getInt(32));
-            MethodCodec methodCodec = new MethodCodec(seed(entry));
             if (!Arrays.equals(bound, entry.encoded.boundaries) || !Arrays.equals(plain, expected)
-                    || !Arrays.equals(methodCodec.transform(tries, 0, ReaderFormats.TRIES),
-                            methodCodec.transform(entry.encoded.tries, 0, ReaderFormats.TRIES)))
+                    || !Arrays.equals(DemandCodec.transformDomain(tries, seed(entry), ReaderFormats.TRIES),
+                            DemandCodec.transformDomain(entry.encoded.tries, seed(entry), ReaderFormats.TRIES)))
                 throw new IllegalStateException("Demand code/tries roundtrip mismatch: " + entry.id);
         }
     }

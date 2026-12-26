@@ -142,10 +142,78 @@ private:
     static const unsigned CACHE_SLOTS = 16;
 
     unsigned kind(uint32_t pc) const { return (boundaries_[pc / 2] >> ((pc & 1) * 4)) & 15; }
-    static uint64_t mix(uint64_t x) {
-        x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
-        return x ^ (x >> 31);
+    static uint64_t rotl64(uint64_t x, unsigned r) {
+        return (x << r) | (x >> (64u - r));
+    }
+    static uint32_t rotl32(uint32_t x, unsigned r) {
+        return (x << r) | (x >> (32u - r));
+    }
+    static uint64_t readerKeyBlock(uint64_t seed, uint32_t domain, uint32_t block) {
+        switch (domain) {
+            case NMMP_READER_FETCH: {
+                // Twisted rotate-multiply mix (distinct from textbook SplitMix64).
+                uint64_t x = seed ^ (uint64_t(block) * UINT64_C(0x9fb21c651e98df25))
+                        ^ UINT64_C(0x2545f4914f6cdd1d);
+                x ^= rotl64(x, 49u) ^ rotl64(x, 24u);
+                x *= UINT64_C(0x9fb21c651e98df25);
+                x ^= x >> 28u;
+                x *= UINT64_C(0x9fb21c651e98df25);
+                return x ^ (x >> 28u);
+            }
+            case NMMP_READER_OPERAND: {
+                // 3-round 32-bit ARX quarter-mix (zero 64-bit multiplies).
+                uint32_t a = uint32_t(seed) ^ block ^ UINT32_C(0x61707865);
+                uint32_t b = uint32_t(seed >> 32u) ^ (block * UINT32_C(0x9e3779b1))
+                        ^ UINT32_C(0x3320646e);
+                for (unsigned r = 0; r < 3u; ++r) {
+                    a += b; b = rotl32(b ^ a, 16u);
+                    b += a ^ UINT32_C(0x79622d32); a = rotl32(a ^ b, 12u);
+                    a += b; b = rotl32(b ^ a, 8u);
+                    b += a ^ UINT32_C(0x6b206574); a = rotl32(a ^ b, 7u);
+                }
+                return uint64_t(a) | (uint64_t(b) << 32u);
+            }
+            case NMMP_READER_WIDE: {
+                // 4-round 32-bit Feistel mix.
+                uint32_t l = uint32_t(seed ^ UINT64_C(0xa0761d6478bd642f)) + block;
+                uint32_t r = uint32_t((seed >> 32u) ^ UINT64_C(0xe7037ed1a0b428db)) ^ (block << 7u);
+                for (unsigned i = 0; i < 4u; ++i) {
+                    uint32_t f = (r ^ UINT32_C(0x85ebca6b)) * UINT32_C(0xc2b2ae35);
+                    f = rotl32(f ^ (f >> 15u), 13u) + (i * UINT32_C(0x27d4eb2d));
+                    const uint32_t next = l ^ f;
+                    l = r; r = next;
+                }
+                return uint64_t(l) | (uint64_t(r) << 32u);
+            }
+            case NMMP_READER_PAYLOAD: {
+                // Nonlinear 4-bit PRESENT S-box + diffuse rotation.
+                static const uint8_t kSbox[16] = {
+                        0x0cu, 0x05u, 0x06u, 0x0bu, 0x09u, 0x00u, 0x0au, 0x0du,
+                        0x03u, 0x0eu, 0x0fu, 0x08u, 0x04u, 0x07u, 0x01u, 0x02u
+                };
+                uint64_t x = seed ^ (uint64_t(block) * UINT64_C(0xd6e8feb86659fd93))
+                        ^ UINT64_C(0x517cc1b727220a95);
+                for (unsigned round = 0; round < 2u; ++round) {
+                    uint64_t s = 0;
+                    for (unsigned n = 0; n < 16u; ++n) {
+                        s |= uint64_t(kSbox[(x >> (n * 4u)) & 0xfu]) << (n * 4u);
+                    }
+                    x = rotl64(s, 19u) ^ (s * UINT64_C(0x9e3779b185ebca87));
+                    x ^= x >> 29u;
+                }
+                return x;
+            }
+            case NMMP_READER_TRIES:
+            default: {
+                // Xorshift64* + Weyl-rotate hybrid.
+                uint64_t x = (seed + UINT64_C(0x9e3779b97f4a7c15))
+                        ^ (uint64_t(block) * UINT64_C(0x6c8e9cf570932bd5));
+                x ^= x >> 12u; x ^= x << 25u; x ^= x >> 27u;
+                x *= UINT64_C(0x2545f4914f6cdd1d);
+                x = rotl64(x, 31u) + seed;
+                return x ^ (x >> 32u);
+            }
+        }
     }
     uint64_t keyBlock(uint32_t pos, uint32_t domain) {
         const unsigned cacheDomain = domain - NMMP_READER_FETCH;
@@ -157,8 +225,7 @@ private:
 #if defined(NMMP_VM_READER_TEST)
             ++cacheMisses_;
 #endif
-            const uint64_t input = seed_ ^ (uint64_t(domain) * UINT64_C(0xd6e8feb86659fd93));
-            cache_[cacheDomain][slot] = mix(input ^ block);
+            cache_[cacheDomain][slot] = readerKeyBlock(seed_, domain, block);
             cacheTag_[cacheDomain][slot] = tag;
             cacheValid_[cacheDomain] |= bit;
         }

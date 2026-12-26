@@ -2,19 +2,32 @@
 
 #include "VmInit.h"
 #include <sys/mman.h>
+#include <time.h>
 #include "NativeProgramConfig.h"
 
-struct SeedContext { uint64_t seed, maskTag; };
+struct SeedContext { uint64_t maskedSeed, seedPad, maskTag; };
+static const uint64_t kSeedPadCookie = UINT64_C(0xa55a93c7e12d4b83);
 static VmInit gCodecInit = NMMP_VM_INIT;
 static const SeedContext *gSeed = nullptr;
 static void wipe(void *data, size_t size) {
     volatile uint8_t *p = static_cast<volatile uint8_t *>(data);
     while (size--) *p++ = 0;
 }
+static uint64_t rotl64(uint64_t x, unsigned r) { return (x << r) | (x >> (64U - r)); }
+static uint64_t rotr64(uint64_t x, unsigned r) { return (x >> r) | (x << (64U - r)); }
 static uint64_t maskTag(uint64_t x) {
     x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
     return x ^ (x >> 31);
+}
+static uint64_t deriveRuntimePad(const void *memory, uint64_t salt) {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t mixVal = (static_cast<uint64_t>(ts.tv_sec) << 29U) ^ static_cast<uint64_t>(ts.tv_nsec)
+            ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(memory))
+            ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&ts)) ^ salt;
+    uint64_t pad = maskTag(mixVal ^ UINT64_C(0x6c8e9cf570932bd5));
+    return pad ? pad : UINT64_C(0x2545f4914f6cdd1d);
 }
 static bool initializeSeed(void *argument) {
     uint64_t mask = *static_cast<uint64_t *>(argument), seed = 0;
@@ -27,28 +40,16 @@ static bool initializeSeed(void *argument) {
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (memory == MAP_FAILED) { wipe(&seed, sizeof(seed)); wipe(&mask, sizeof(mask)); return false; }
     auto *context = static_cast<SeedContext *>(memory);
-    context->seed = seed; context->maskTag = maskTag(mask);
-    wipe(&seed, sizeof(seed)); wipe(&mask, sizeof(mask));
+    uint64_t pad = deriveRuntimePad(memory, maskTag(mask));
+    context->maskedSeed = seed ^ pad;
+    context->seedPad = rotl64(pad, 17U) ^ kSeedPadCookie;
+    context->maskTag = maskTag(mask);
+    wipe(&pad, sizeof(pad)); wipe(&seed, sizeof(seed)); wipe(&mask, sizeof(mask));
     if (mprotect(memory, sizeof(SeedContext), PROT_READ)) {
         wipe(memory, sizeof(SeedContext)); munmap(memory, sizeof(SeedContext)); return false;
     }
     gSeed = context;
     return true;
-}
-
-// 密钥流算法只保留在当前翻译单元，避免生成代码中出现未保护副本。
-static uint8_t vmCodecKeyByte(uint64_t seed, uint32_t id,
-                              uint32_t domain,
-                              uint32_t byteIndex) {
-    const uint64_t blockIndex = ((uint64_t) byteIndex) >> 3U;
-    uint64_t value = seed
-            ^ ((uint64_t) id * UINT64_C(0x9e3779b97f4a7c15))
-            ^ ((uint64_t) domain * UINT64_C(0xd6e8feb86659fd93))
-            ^ blockIndex;
-    value = (value ^ (value >> 30U)) * UINT64_C(0xbf58476d1ce4e5b9);
-    value = (value ^ (value >> 27U)) * UINT64_C(0x94d049bb133111eb);
-    value ^= value >> 31U;
-    return (uint8_t) ((value >> ((byteIndex & 7U) * 8U)) & UINT64_C(0xff));
 }
 
 extern "C"
@@ -62,7 +63,9 @@ bool vmCodecActivate(uint64_t bindingMask) {
 extern "C"
 bool vmCodecGetSeed(uint64_t *seed) {
     if (!seed || !vmCodecIsActivated()) return false;
-    *seed = gSeed->seed;
+    uint64_t pad = rotr64(gSeed->seedPad ^ kSeedPadCookie, 17U);
+    *seed = gSeed->maskedSeed ^ pad;
+    wipe(&pad, sizeof(pad));
     return true;
 }
 

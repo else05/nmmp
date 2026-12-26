@@ -21,6 +21,14 @@ bool nmmpProtectionMarkerPresentWithInternalForTest(const char *root,
 bool nmmpProtectionMarkerPersistWithInternalForTest(const char *root,
                                                     const char *internalRoot,
                                                     const char *packageName);
+bool nmmpProtectionMarkerPresentWithDeviceSaltForTest(const char *root,
+                                                      const char *internalRoot,
+                                                      const char *packageName,
+                                                      const char *deviceSalt);
+bool nmmpProtectionMarkerPersistWithDeviceSaltForTest(const char *root,
+                                                      const char *internalRoot,
+                                                      const char *packageName,
+                                                      const char *deviceSalt);
 #endif
 
 #endif

@@ -5,14 +5,18 @@
 #include "PrivateLoaderState.h"
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <time.h>
 #if defined(__ANDROID__)
 #include <android/api-level.h>
 #endif
 
+extern "C" __attribute__((weak)) uint64_t nmmpProtectionPoisonMask(void);
+
 namespace {
-constexpr uint32_t HEADER = 64, RECORD = 56, MAP_BYTES = 1024;
+constexpr uint32_t HEADER = 64, RECORD = 56, ROW_COUNT = 64, MAP_BYTES = ROW_COUNT * 256;
+constexpr uint64_t ROOT_PAD_COOKIE = UINT64_C(0x5c3e91a7b428d6f1);
 struct Context {
-    uint64_t root;
+    uint64_t maskedRoot, rootPad;
     const uint8_t *blob;
     uint32_t size, count, records, map, boundaryBytes, data;
     uint8_t rows[MAP_BYTES];
@@ -35,6 +39,23 @@ static void wipe(void *p, size_t size) {
     volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
     while (size--) *v++ = 0;
 }
+static uint64_t rotl64(uint64_t x, unsigned r) { return (x << r) | (x >> (64u - r)); }
+static uint64_t rotr64(uint64_t x, unsigned r) { return (x >> r) | (x << (64u - r)); }
+static uint64_t unmaskRoot(const Context *c) {
+    uint64_t pad = rotr64(c->rootPad ^ ROOT_PAD_COOKIE, 23u);
+    const uint64_t root = c->maskedRoot ^ pad;
+    wipe(&pad, sizeof(pad));
+    return root;
+}
+static uint64_t deriveRootPad(const void *memory, uint32_t salt) {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t x = (uint64_t(ts.tv_sec) << 27u) ^ uint64_t(ts.tv_nsec)
+            ^ uint64_t(reinterpret_cast<uintptr_t>(memory))
+            ^ uint64_t(reinterpret_cast<uintptr_t>(&ts)) ^ uint64_t(salt);
+    uint64_t pad = mix(x ^ UINT64_C(0x9fb21c651e98df25));
+    return pad ? pad : UINT64_C(0x517cc1b727220a95);
+}
 static void decode(uint8_t *out, const uint8_t *in, uint32_t size,
                    uint64_t root, uint32_t id, uint32_t domain) {
     const uint64_t base = root ^ (uint64_t(id) * UINT64_C(0x9e3779b97f4a7c15))
@@ -52,23 +73,25 @@ static bool range(uint32_t offset, uint32_t length, uint32_t first, uint32_t end
 static bool record(const Context *c, uint32_t token, uint32_t offset, Record *r) {
     if (!range(offset, RECORD, c->records, c->map) || (offset - c->records) % RECORD) return false;
     uint8_t bytes[RECORD];
-    decode(bytes, c->blob + offset, RECORD, c->root, token, NMMP_READER_RECORD);
-    bool valid = u32(bytes + 48) == 3 && vmCodecHash(bytes, 52) == u32(bytes + 52);
+    uint64_t root = unmaskRoot(c);
+    decode(bytes, c->blob + offset, RECORD, root, token, NMMP_READER_RECORD);
+    bool valid = u32(bytes + 48) == 4 && vmCodecHash(bytes, 52) == u32(bytes + 52);
     if (valid) {
         r->id = u32(bytes); r->tag = u64(bytes + 4);
         r->regs = u32(bytes + 12); r->ins = u32(bytes + 16);
         r->code = u32(bytes + 20); r->codeBytes = u32(bytes + 24);
         r->tries = u32(bytes + 28); r->triesBytes = u32(bytes + 32);
         r->boundary = u32(bytes + 36); r->boundaryBytes = u32(bytes + 40); r->row = u32(bytes + 44);
-        r->seed = mix(c->root ^ (uint64_t(r->id) * UINT64_C(0x9e3779b97f4a7c15))
+        r->seed = mix(root ^ (uint64_t(r->id) * UINT64_C(0x9e3779b97f4a7c15))
                 ^ r->tag ^ (uint64_t(r->regs) << 32) ^ r->ins);
-        valid = r->regs <= 65535 && r->ins <= r->regs && r->row == (r->seed & 3)
+        valid = r->regs <= 65535 && r->ins <= r->regs && r->row == (r->seed & (ROW_COUNT - 1u))
                 && r->codeBytes && !(r->codeBytes & 1)
                 && r->boundaryBytes == (uint64_t(r->codeBytes) + 3) / 4
                 && range(r->code, r->codeBytes, c->data, c->size)
                 && range(r->tries, r->triesBytes, c->data, c->size)
                 && range(r->boundary, r->boundaryBytes, 0, c->boundaryBytes);
     }
+    wipe(&root, sizeof(root));
     wipe(bytes, sizeof(bytes));
     return valid;
 }
@@ -107,8 +130,8 @@ static bool initialize(void *argument) {
     size_t allocation = 0;
     bool ok = false;
     do {
-        if (!b || m->size < HEADER || memcmp(b, "VMOD0003", 8)
-                || u32(b + 8) != 3 || u32(b + 12) != 4 || u32(b + 16) != m->moduleId
+        if (!b || m->size < HEADER || memcmp(b, "VMOD0004", 8)
+                || u32(b + 8) != 4 || u32(b + 12) != ROW_COUNT || u32(b + 16) != m->moduleId
                 || u32(b + 24) != HEADER || u32(b + 44) != m->size || u64(b + 48) != m->buildId
                 || u32(b + 56) || u32(b + 60) || vmCodecHash(b, m->size) != m->hash) break;
         uint32_t count = u32(b + 20), map = u32(b + 28), boundary = u32(b + 32);
@@ -120,13 +143,17 @@ static bool initialize(void *argument) {
         void *memory = mmap(nullptr, allocation, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (memory == MAP_FAILED) break;
         c = static_cast<Context *>(memory);
-        c->root = root; c->blob = b; c->size = m->size; c->count = count;
+        uint64_t pad = deriveRootPad(memory, m->hash);
+        c->maskedRoot = root ^ pad;
+        c->rootPad = rotl64(pad, 23u) ^ ROOT_PAD_COOKIE;
+        wipe(&pad, sizeof(pad));
+        c->blob = b; c->size = m->size; c->count = count;
         c->records = HEADER + count * 8; c->map = map; c->boundaryBytes = boundaryBytes; c->data = data;
         decode(c->rows, b + map, MAP_BYTES, root, m->moduleId, NMMP_READER_MAP);
         auto *bounds = reinterpret_cast<uint8_t *>(c + 1);
         decode(bounds, b + boundary, boundaryBytes, root, m->moduleId, NMMP_READER_DIRECTORY);
         bool valid = true;
-        for (unsigned row = 0; row < 4; ++row) {
+        for (unsigned row = 0; row < ROW_COUNT; ++row) {
             bool seen[256] = {};
             if (c->rows[row * 256]) valid = false;
             for (unsigned i = 0; i < 256; ++i) {
@@ -180,7 +207,7 @@ static bool initialize(void *argument) {
     return ok;
 }
 static void error(JNIEnv *env) {
-    if (!env->ExceptionCheck()) dvmThrowInternalError(env, "Invalid on-demand module or token");
+    if (!env->ExceptionCheck()) dvmThrowInternalError(env, nullptr);
 }
 }
 
@@ -210,8 +237,12 @@ jvalue vmExecuteToken(JNIEnv *env, const vmDemandModule *m, u4 token,
             || r.regs != registerCapacity) {
         wipe(&r, sizeof(r)); error(env); return {};
     }
+    const uint64_t poison = nmmpProtectionPoisonMask ? nmmpProtectionPoisonMask() : 0;
+    const uint64_t effectiveSeed = r.seed ^ poison;
+    const uint32_t effectiveRow = (r.row ^ uint32_t(poison)) & (ROW_COUNT - 1u);
     VmReader reader(c->blob + r.code, r.codeBytes, c->blob + r.tries, r.triesBytes,
-            reinterpret_cast<const uint8_t *>(c + 1) + r.boundary, r.seed, c->rows + r.row * 256);
+            reinterpret_cast<const uint8_t *>(c + 1) + r.boundary, effectiveSeed,
+            c->rows + effectiveRow * 256);
     const vmCode frame = {nullptr, r.codeBytes / 2, regs, regFlags, nullptr, r.triesBytes, &reader, registerCapacity};
     wipe(&r, sizeof(r));
     return vmInterpretReader(env, &frame, resolver, &reader);

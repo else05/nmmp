@@ -66,7 +66,8 @@ if (NMMP_POLICY_RUNTIME_TESTS)
     foreach (CASE truncation integrity-race decision-zero decision-complement integrity-latch native-required native-shards interval stages single-sampler async-single-worker worker-create-failure art-runtime-policy maps-tail maps-false-positive maps-invalid
             jni-pending jni-method-error jni-call-error app-debug-retained native-mismatch native-unavailable environment-startup
             clock-startup clock-periodic clock-acquired clock-completion art-diagnostic caller-stack stack-not-starved observe-marker-allowed art-debug-preserved
-            blacklist-injection blacklist-integrity blacklist-jni-table)
+            blacklist-injection blacklist-integrity blacklist-jni-table
+            status-mmap-spoof ida-port-blacklist art-debugger-blacklist app-env-no-brick)
         add_test(NAME protection_policy_runtime_${CASE} COMMAND policy_runtime_test ${CASE})
         set_tests_properties(protection_policy_runtime_${CASE} PROPERTIES TIMEOUT 10)
     endforeach ()

@@ -66,10 +66,26 @@ static void decodeExpectedSignerDigest(uint8_t digest[kSignerDigestSize]) {
     }
 }
 
+static void decodeBindXor(const volatile uint8_t *encoded, size_t size, char *out) {
+    for (size_t i = 0; i < size; ++i) out[i] = static_cast<char>(encoded[i] ^ 0x5a);
+    out[size] = '\0';
+}
+
 static jint sdkInt(JNIEnv *env) {
-    jclass versionClass = env->FindClass("android/os/Build$VERSION");
+    static const volatile uint8_t kBuildVerCls[] = {
+            0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x75,0x35,0x29,0x75,0x18,0x2f,0x33,0x36,0x3e,
+            0x7e,0x0c,0x1f,0x08,0x09,0x13,0x15,0x14
+    };
+    static const volatile uint8_t kSdkInt[] = {0x09,0x1e,0x11,0x05,0x13,0x14,0x0e};
+    char clsBuf[32];
+    char fldBuf[16];
+    decodeBindXor(kBuildVerCls, sizeof(kBuildVerCls), clsBuf);
+    jclass versionClass = env->FindClass(clsBuf);
+    secureZero(clsBuf, sizeof(clsBuf));
     if (versionClass == nullptr) return -1;
-    jfieldID field = env->GetStaticFieldID(versionClass, "SDK_INT", "I");
+    decodeBindXor(kSdkInt, sizeof(kSdkInt), fldBuf);
+    jfieldID field = env->GetStaticFieldID(versionClass, fldBuf, "I");
+    secureZero(fldBuf, sizeof(fldBuf));
     if (field == nullptr) {
         env->DeleteLocalRef(versionClass);
         return -1;
@@ -83,12 +99,24 @@ static jobject getPackageInfo(JNIEnv *env,
                               jobject packageManager,
                               jstring packageName,
                               jint flags) {
+    static const volatile uint8_t kGetPkgInfo[] = {
+            0x3d,0x3f,0x2e,0x0a,0x3b,0x39,0x31,0x3b,0x3d,0x3f,0x13,0x34,0x3c,0x35
+    };
+    static const volatile uint8_t kGetPkgInfoSig[] = {
+            0x72,0x16,0x30,0x3b,0x2c,0x3b,0x75,0x36,0x3b,0x34,0x3d,0x75,0x09,0x2e,0x28,0x33,
+            0x34,0x3d,0x61,0x13,0x73,0x16,0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x75,0x39,0x35,
+            0x34,0x2e,0x3f,0x34,0x2e,0x75,0x2a,0x37,0x75,0x0a,0x3b,0x39,0x31,0x3b,0x3d,0x3f,
+            0x13,0x34,0x3c,0x35,0x61
+    };
     jclass managerClass = env->GetObjectClass(packageManager);
     if (managerClass == nullptr) return nullptr;
-    jmethodID method = env->GetMethodID(
-            managerClass,
-            "getPackageInfo",
-            "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;");
+    char nameBuf[24];
+    char sigBuf[64];
+    decodeBindXor(kGetPkgInfo, sizeof(kGetPkgInfo), nameBuf);
+    decodeBindXor(kGetPkgInfoSig, sizeof(kGetPkgInfoSig), sigBuf);
+    jmethodID method = env->GetMethodID(managerClass, nameBuf, sigBuf);
+    secureZero(nameBuf, sizeof(nameBuf));
+    secureZero(sigBuf, sizeof(sigBuf));
     env->DeleteLocalRef(managerClass);
     if (method == nullptr) return nullptr;
     return env->CallObjectMethod(packageManager, method, packageName, flags);
@@ -97,6 +125,13 @@ static jobject getPackageInfo(JNIEnv *env,
 static jobjectArray currentSignatures(JNIEnv *env,
                                       jobject packageManager,
                                       jstring packageName) {
+    static const volatile uint8_t kSignatures[] = {
+            0x29,0x33,0x3d,0x34,0x3b,0x2e,0x2f,0x28,0x3f,0x29
+    };
+    static const volatile uint8_t kSignaturesSig[] = {
+            0x01,0x16,0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x75,0x39,0x35,0x34,0x2e,0x3f,0x34,
+            0x2e,0x75,0x2a,0x37,0x75,0x09,0x33,0x3d,0x34,0x3b,0x2e,0x2f,0x28,0x3f,0x61
+    };
     jobject packageInfo = getPackageInfo(
             env, packageManager, packageName, 0x00000040);
     if (packageInfo == nullptr) return nullptr;
@@ -106,8 +141,13 @@ static jobjectArray currentSignatures(JNIEnv *env,
         env->DeleteLocalRef(packageInfo);
         return nullptr;
     }
-    jfieldID field = env->GetFieldID(
-            infoClass, "signatures", "[Landroid/content/pm/Signature;");
+    char fldBuf[16];
+    char sigBuf[40];
+    decodeBindXor(kSignatures, sizeof(kSignatures), fldBuf);
+    decodeBindXor(kSignaturesSig, sizeof(kSignaturesSig), sigBuf);
+    jfieldID field = env->GetFieldID(infoClass, fldBuf, sigBuf);
+    secureZero(fldBuf, sizeof(fldBuf));
+    secureZero(sigBuf, sizeof(sigBuf));
     jobjectArray result = field == nullptr ? nullptr : static_cast<jobjectArray>(
             env->GetObjectField(packageInfo, field));
     env->DeleteLocalRef(infoClass);
@@ -116,30 +156,63 @@ static jobjectArray currentSignatures(JNIEnv *env,
 }
 
 static jobject packageManager(JNIEnv *env, jobject context) {
+    static const volatile uint8_t kGetPkgMgr[] = {
+            0x3d,0x3f,0x2e,0x0a,0x3b,0x39,0x31,0x3b,0x3d,0x3f,0x17,0x3b,0x34,0x3b,0x3d,0x3f,0x28
+    };
+    static const volatile uint8_t kGetPkgMgrSig[] = {
+            0x72,0x73,0x16,0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x75,0x39,0x35,0x34,0x2e,0x3f,
+            0x34,0x2e,0x75,0x2a,0x37,0x75,0x0a,0x3b,0x39,0x31,0x3b,0x3d,0x3f,0x17,0x3b,0x34,
+            0x3b,0x3d,0x3f,0x28,0x61
+    };
     jclass contextClass = env->GetObjectClass(context);
     if (contextClass == nullptr) return nullptr;
-    jmethodID method = env->GetMethodID(
-            contextClass,
-            "getPackageManager",
-            "()Landroid/content/pm/PackageManager;");
+    char nameBuf[24];
+    char sigBuf[44];
+    decodeBindXor(kGetPkgMgr, sizeof(kGetPkgMgr), nameBuf);
+    decodeBindXor(kGetPkgMgrSig, sizeof(kGetPkgMgrSig), sigBuf);
+    jmethodID method = env->GetMethodID(contextClass, nameBuf, sigBuf);
+    secureZero(nameBuf, sizeof(nameBuf));
+    secureZero(sigBuf, sizeof(sigBuf));
     env->DeleteLocalRef(contextClass);
     return method == nullptr ? nullptr : env->CallObjectMethod(context, method);
 }
 
 static jstring packageName(JNIEnv *env, jobject context) {
+    static const volatile uint8_t kGetPkgName[] = {
+            0x3d,0x3f,0x2e,0x0a,0x3b,0x39,0x31,0x3b,0x3d,0x3f,0x14,0x3b,0x37,0x3f
+    };
+    static const volatile uint8_t kRetStrSig[] = {
+            0x72,0x73,0x16,0x30,0x3b,0x2c,0x3b,0x75,0x36,0x3b,0x34,0x3d,0x75,0x09,0x2e,0x28,
+            0x33,0x34,0x3d,0x61
+    };
     jclass contextClass = env->GetObjectClass(context);
     if (contextClass == nullptr) return nullptr;
-    jmethodID method = env->GetMethodID(
-            contextClass, "getPackageName", "()Ljava/lang/String;");
+    char nameBuf[24];
+    char sigBuf[28];
+    decodeBindXor(kGetPkgName, sizeof(kGetPkgName), nameBuf);
+    decodeBindXor(kRetStrSig, sizeof(kRetStrSig), sigBuf);
+    jmethodID method = env->GetMethodID(contextClass, nameBuf, sigBuf);
+    secureZero(nameBuf, sizeof(nameBuf));
+    secureZero(sigBuf, sizeof(sigBuf));
     env->DeleteLocalRef(contextClass);
     return method == nullptr ? nullptr : static_cast<jstring>(
             env->CallObjectMethod(context, method));
 }
 
 static jbyteArray certificateBytes(JNIEnv *env, jobject signature) {
+    static const volatile uint8_t kToByteArray[] = {
+            0x2e,0x35,0x18,0x23,0x2e,0x3f,0x1b,0x28,0x28,0x3b,0x23
+    };
+    static const volatile uint8_t kToByteArraySig[] = {0x72,0x73,0x01,0x18};
     jclass signatureClass = env->GetObjectClass(signature);
     if (signatureClass == nullptr) return nullptr;
-    jmethodID method = env->GetMethodID(signatureClass, "toByteArray", "()[B");
+    char nameBuf[16];
+    char sigBuf[8];
+    decodeBindXor(kToByteArray, sizeof(kToByteArray), nameBuf);
+    decodeBindXor(kToByteArraySig, sizeof(kToByteArraySig), sigBuf);
+    jmethodID method = env->GetMethodID(signatureClass, nameBuf, sigBuf);
+    secureZero(nameBuf, sizeof(nameBuf));
+    secureZero(sigBuf, sizeof(sigBuf));
     env->DeleteLocalRef(signatureClass);
     return method == nullptr ? nullptr : static_cast<jbyteArray>(
             env->CallObjectMethod(signature, method));

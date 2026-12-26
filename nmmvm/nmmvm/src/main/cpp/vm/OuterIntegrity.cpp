@@ -84,10 +84,28 @@ bool nmmpLocateOuterEntry(const NmmpArtifactEntry *entries, size_t count, uintpt
     const NmmpLoadedModule *outer = nullptr;
     NmmpLoadedModule foundLibc = {};
     bool valid = modules.complete;
+    static const volatile uint8_t kSysLibc[] = {
+            0x75,0x29,0x23,0x29,0x2e,0x3f,0x37,0x75,0x36,0x33,0x38,0x6c,0x6e,0x75,0x36,0x33,
+            0x38,0x39,0x74,0x29,0x35
+    };
+    static const volatile uint8_t kApexLibc[] = {
+            0x75,0x3b,0x2a,0x3f,0x22,0x75,0x39,0x35,0x37,0x74,0x3b,0x34,0x3e,0x28,0x35,0x33,
+            0x3e,0x74,0x28,0x2f,0x34,0x2e,0x33,0x37,0x3f,0x75,0x36,0x33,0x38,0x6c,0x6e,0x75,
+            0x38,0x33,0x35,0x34,0x33,0x39,0x75,0x36,0x33,0x38,0x39,0x74,0x29,0x35
+    };
+    static const volatile uint8_t kLibArm64Prefix[] = {
+            0x36,0x33,0x38,0x75,0x3b,0x28,0x37,0x6c,0x6e,0x77,0x2c,0x62,0x3b,0x75
+    };
+    char sysLibc[sizeof(kSysLibc) + 1];
+    char apexLibc[sizeof(kApexLibc) + 1];
+    for (size_t i = 0; i < sizeof(kSysLibc); ++i) sysLibc[i] = static_cast<char>(kSysLibc[i] ^ 0x5a);
+    sysLibc[sizeof(kSysLibc)] = '\0';
+    for (size_t i = 0; i < sizeof(kApexLibc); ++i) apexLibc[i] = static_cast<char>(kApexLibc[i] ^ 0x5a);
+    apexLibc[sizeof(kApexLibc)] = '\0';
     if (valid) for (size_t i = 0; i < modules.count; ++i) {
         const auto &candidate = modules.modules[i];
-        if (!std::strcmp(candidate.name, "/system/lib64/libc.so")
-                || !std::strcmp(candidate.name, "/apex/com.android.runtime/lib64/bionic/libc.so")) {
+        if (!std::strcmp(candidate.name, sysLibc)
+                || !std::strcmp(candidate.name, apexLibc)) {
             if (foundLibc.count) { valid = false; break; }
             foundLibc = candidate;
         }
@@ -99,6 +117,8 @@ bool nmmpLocateOuterEntry(const NmmpArtifactEntry *entries, size_t count, uintpt
         }
         if (!valid) break;
     }
+    std::memset(sysLibc, 0, sizeof(sysLibc));
+    std::memset(apexLibc, 0, sizeof(apexLibc));
     if (!valid || !outer || !foundLibc.count) {
         nmmpFreeLoadedModules(&modules);
         return false;
@@ -109,13 +129,16 @@ bool nmmpLocateOuterEntry(const NmmpArtifactEntry *entries, size_t count, uintpt
     const char *name = std::strrchr(outerModule->name, '/');
     name = name ? name + 1 : outerModule->name;
     const size_t nameLen = std::strlen(name);
-    const char prefix[] = "lib/arm64-v8a/";
+    char prefix[sizeof(kLibArm64Prefix) + 1];
+    for (size_t i = 0; i < sizeof(kLibArm64Prefix); ++i) prefix[i] = static_cast<char>(kLibArm64Prefix[i] ^ 0x5a);
+    prefix[sizeof(kLibArm64Prefix)] = '\0';
+    const size_t prefixLen = sizeof(kLibArm64Prefix);
     size_t matched = count;
     for (size_t i = 0; i < count; ++i) {
-        if (entries[i].name_size == sizeof(prefix) - 1 + nameLen
-                && !std::memcmp(entries[i].name, prefix, sizeof(prefix) - 1)
-                && !std::memcmp(entries[i].name + sizeof(prefix) - 1, name, nameLen)) {
-            if (matched != count) return false;
+        if (entries[i].name_size == prefixLen + nameLen
+                && !std::memcmp(entries[i].name, prefix, prefixLen)
+                && !std::memcmp(entries[i].name + prefixLen, name, nameLen)) {
+            if (matched != count) { std::memset(prefix, 0, sizeof(prefix)); return false; }
             matched = i;
         }
     }
@@ -128,15 +151,16 @@ bool nmmpLocateOuterEntry(const NmmpArtifactEntry *entries, size_t count, uintpt
         if (outerPathLen >= 4 && !std::memcmp(outerModule->name + outerPathLen - 4, ".apk", 4)) {
             for (size_t i = 0; i < count; ++i) {
                 const size_t entryLen = entries[i].name_size;
-                if (entryLen > sizeof(prefix) - 1 + 3
-                        && !std::memcmp(entries[i].name, prefix, sizeof(prefix) - 1)
+                if (entryLen > prefixLen + 3
+                        && !std::memcmp(entries[i].name, prefix, prefixLen)
                         && !std::memcmp(entries[i].name + entryLen - 3, ".so", 3)) {
-                    if (matched != count) return false;
+                    if (matched != count) { std::memset(prefix, 0, sizeof(prefix)); return false; }
                     matched = i;
                 }
             }
         }
     }
+    std::memset(prefix, 0, sizeof(prefix));
     if (matched == count) return false;
     *entryIndex = matched;
     return true;

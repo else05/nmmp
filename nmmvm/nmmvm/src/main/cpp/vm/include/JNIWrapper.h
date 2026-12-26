@@ -171,8 +171,119 @@ typedef struct {
 
 } JNIWrapper;
 
+#define NMMP_JNI_SLOT_MASK 0x5a73u
 
-const JNIWrapper *getJNIWrapper();
+#define NMMP_JNI_WRAPPER_SLOTS(X) \
+    X(Throw, 0) \
+    X(ExceptionOccurred, 1) \
+    X(ExceptionClear, 2) \
+    X(DeleteLocalRef, 3) \
+    X(IsSameObject, 4) \
+    X(NewLocalRef, 5) \
+    X(AllocObject, 6) \
+    X(NewObjectA, 7) \
+    X(IsInstanceOf, 8) \
+    X(CallObjectMethodA, 9) \
+    X(CallBooleanMethodA, 10) \
+    X(CallByteMethodA, 11) \
+    X(CallCharMethodA, 12) \
+    X(CallShortMethodA, 13) \
+    X(CallIntMethodA, 14) \
+    X(CallLongMethodA, 15) \
+    X(CallFloatMethodA, 16) \
+    X(CallDoubleMethodA, 17) \
+    X(CallVoidMethodA, 18) \
+    X(CallNonvirtualObjectMethodA, 19) \
+    X(CallNonvirtualBooleanMethodA, 20) \
+    X(CallNonvirtualByteMethodA, 21) \
+    X(CallNonvirtualCharMethodA, 22) \
+    X(CallNonvirtualShortMethodA, 23) \
+    X(CallNonvirtualIntMethodA, 24) \
+    X(CallNonvirtualLongMethodA, 25) \
+    X(CallNonvirtualFloatMethodA, 26) \
+    X(CallNonvirtualDoubleMethodA, 27) \
+    X(CallNonvirtualVoidMethodA, 28) \
+    X(GetObjectField, 29) \
+    X(GetBooleanField, 30) \
+    X(GetByteField, 31) \
+    X(GetCharField, 32) \
+    X(GetShortField, 33) \
+    X(GetIntField, 34) \
+    X(GetLongField, 35) \
+    X(GetFloatField, 36) \
+    X(GetDoubleField, 37) \
+    X(SetObjectField, 38) \
+    X(SetBooleanField, 39) \
+    X(SetByteField, 40) \
+    X(SetCharField, 41) \
+    X(SetShortField, 42) \
+    X(SetIntField, 43) \
+    X(SetLongField, 44) \
+    X(SetFloatField, 45) \
+    X(SetDoubleField, 46) \
+    X(CallStaticObjectMethodA, 47) \
+    X(CallStaticBooleanMethodA, 48) \
+    X(CallStaticByteMethodA, 49) \
+    X(CallStaticCharMethodA, 50) \
+    X(CallStaticShortMethodA, 51) \
+    X(CallStaticIntMethodA, 52) \
+    X(CallStaticLongMethodA, 53) \
+    X(CallStaticFloatMethodA, 54) \
+    X(CallStaticDoubleMethodA, 55) \
+    X(CallStaticVoidMethodA, 56) \
+    X(GetStaticObjectField, 57) \
+    X(GetStaticBooleanField, 58) \
+    X(GetStaticByteField, 59) \
+    X(GetStaticCharField, 60) \
+    X(GetStaticShortField, 61) \
+    X(GetStaticIntField, 62) \
+    X(GetStaticLongField, 63) \
+    X(GetStaticFloatField, 64) \
+    X(GetStaticDoubleField, 65) \
+    X(SetStaticObjectField, 66) \
+    X(SetStaticBooleanField, 67) \
+    X(SetStaticByteField, 68) \
+    X(SetStaticCharField, 69) \
+    X(SetStaticShortField, 70) \
+    X(SetStaticIntField, 71) \
+    X(SetStaticLongField, 72) \
+    X(SetStaticFloatField, 73) \
+    X(SetStaticDoubleField, 74) \
+    X(GetArrayLength, 75) \
+    X(NewObjectArray, 76) \
+    X(GetObjectArrayElement, 77) \
+    X(SetObjectArrayElement, 78) \
+    X(NewBooleanArray, 79) \
+    X(NewByteArray, 80) \
+    X(NewCharArray, 81) \
+    X(NewShortArray, 82) \
+    X(NewIntArray, 83) \
+    X(NewLongArray, 84) \
+    X(NewFloatArray, 85) \
+    X(NewDoubleArray, 86) \
+    X(GetBooleanArrayRegion, 87) \
+    X(GetByteArrayRegion, 88) \
+    X(GetCharArrayRegion, 89) \
+    X(GetShortArrayRegion, 90) \
+    X(GetIntArrayRegion, 91) \
+    X(GetLongArrayRegion, 92) \
+    X(GetFloatArrayRegion, 93) \
+    X(GetDoubleArrayRegion, 94) \
+    X(SetBooleanArrayRegion, 95) \
+    X(SetByteArrayRegion, 96) \
+    X(SetCharArrayRegion, 97) \
+    X(SetShortArrayRegion, 98) \
+    X(SetIntArrayRegion, 99) \
+    X(SetLongArrayRegion, 100) \
+    X(SetFloatArrayRegion, 101) \
+    X(SetDoubleArrayRegion, 102) \
+    X(MonitorEnter, 103) \
+    X(MonitorExit, 104) \
+    X(GetPrimitiveArrayCritical, 105) \
+    X(ReleasePrimitiveArrayCritical, 106) \
+    X(ExceptionCheck, 107)
+
+const JNIWrapper *getJNIWrapper(JNIEnv *env);
 
 
 

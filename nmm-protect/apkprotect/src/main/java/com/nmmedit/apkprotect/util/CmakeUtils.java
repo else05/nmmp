@@ -35,12 +35,18 @@ public class CmakeUtils {
                 Pattern.MULTILINE | Pattern.DOTALL);
         final StringWriter opcodeContent = new StringWriter();
         final StringWriter gotoTableContent = new StringWriter();
-        instructionRewriter.generateConfig(opcodeContent, gotoTableContent);
+        final Random dispatchRandom = GeneratorRandom.create("dispatch-table");
+        final int dispatchIdxMask = 1 + dispatchRandom.nextInt(255);
+        instructionRewriter.generateConfig(opcodeContent, gotoTableContent, dispatchIdxMask);
         String headerContent = opcodePattern
                 .matcher(collect)
                 .replaceAll(String.format("enum Opcode {\n%s};\n", opcodeContent.toString()));
 
-        //根据opcode生成goto表
+        headerContent = headerContent.replaceFirst(
+                "#define NMMP_DISPATCH_IDX_MASK\\s+\\d+u?",
+                String.format(Locale.ROOT, "#define NMMP_DISPATCH_IDX_MASK %du", dispatchIdxMask));
+
+        //根据opcode生成编码相对偏移goto表
         final Pattern patternGotoTable = Pattern.compile(
                 "_name\\[kNumPackedOpcodes\\] = \\{.*?};",
                 Pattern.MULTILINE | Pattern.DOTALL);
@@ -377,9 +383,33 @@ public class CmakeUtils {
 
             try (Writer fileWriter = new OutputStreamWriter(
                     new FileOutputStream(file), StandardCharsets.UTF_8)) {
-                final String doc = matcherWrapper.replaceAll("typedef struct {\n" +
+                String doc = matcherWrapper.replaceAll("typedef struct {\n" +
                         randomList(funcs, GeneratorRandom.create("jni-layout")) +
                         "} JNIWrapper;");
+                final Pattern slotBlockPattern = Pattern.compile(
+                        "#define NMMP_JNI_WRAPPER_SLOTS\\(X\\)(?:\\s*\\\\\\r?\\n\\s*X\\([A-Za-z0-9_]+,\\s*\\d+\\))+",
+                        Pattern.MULTILINE);
+                final Matcher slotBlockMatcher = slotBlockPattern.matcher(doc);
+                if (slotBlockMatcher.find()) {
+                    final Random slotRandom = GeneratorRandom.create("jni-slots");
+                    final int mask = 1 + slotRandom.nextInt(0xfffe);
+                    doc = doc.replaceFirst(
+                            "#define NMMP_JNI_SLOT_MASK\\s+0x[0-9a-fA-F]+u?",
+                            String.format(Locale.ROOT, "#define NMMP_JNI_SLOT_MASK 0x%04xu", mask));
+                    final Matcher nameMatcher = Pattern.compile("X\\(([A-Za-z0-9_]+),\\s*\\d+\\)")
+                            .matcher(slotBlockMatcher.group(0));
+                    final ArrayList<String> names = new ArrayList<>();
+                    while (nameMatcher.find()) {
+                        names.add(nameMatcher.group(1));
+                    }
+                    final StringBuilder shuffledSlots = new StringBuilder("#define NMMP_JNI_WRAPPER_SLOTS(X)");
+                    int idx = 0;
+                    while (!names.isEmpty()) {
+                        final String name = names.remove(slotRandom.nextInt(names.size()));
+                        shuffledSlots.append(" \\\n    X(").append(name).append(", ").append(idx++).append(")");
+                    }
+                    doc = slotBlockPattern.matcher(doc).replaceFirst(Matcher.quoteReplacement(shuffledSlots.toString()));
+                }
                 fileWriter.write(doc);
             }
         }

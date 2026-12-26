@@ -1,21 +1,26 @@
 #include "EnvironmentChecks.h"
 #include "Arm64Syscall.h"
+#include "ProtectionEntryGuard.h"
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#if defined(__ANDROID__)
+#include <android/api-level.h>
+#endif
 
 namespace {
 uint64_t milliseconds() {
-    struct timespec value = {};
-    return clock_gettime(CLOCK_MONOTONIC, &value) == 0
-            ? static_cast<uint64_t>(value.tv_sec) * 1000 + value.tv_nsec / 1000000 : 0;
+    const uint64_t ns = nmmpMonotonicNanosHw();
+    return ns ? (ns / UINT64_C(1000000) ? ns / UINT64_C(1000000) : UINT64_C(1)) : 0;
 }
 bool threadId(const char *name) {
     size_t length = 0;
@@ -191,4 +196,337 @@ NmmpCheckStatus nmmpProbeLoopbackPort(uint16_t port) {
     if (error == ECONNREFUSED) return NMMP_CHECK_PASS;
     if (error == EACCES || error == EPERM) return NMMP_CHECK_NOT_APPLICABLE;
     return NMMP_CHECK_UNKNOWN;
+}
+
+namespace {
+static bool hexNibble(char c, unsigned *out) {
+    if (c >= '0' && c <= '9') { *out = static_cast<unsigned>(c - '0'); return true; }
+    if (c >= 'a' && c <= 'f') { *out = static_cast<unsigned>(c - 'a' + 10); return true; }
+    if (c >= 'A' && c <= 'F') { *out = static_cast<unsigned>(c - 'A' + 10); return true; }
+    return false;
+}
+
+static bool tcpLineMatchesListenPort(const char *line, size_t len, uint16_t targetPort) {
+    size_t i = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    while (i < len && line[i] != ' ' && line[i] != '\t') ++i; // sl
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    const size_t localStart = i;
+    while (i < len && line[i] != ' ' && line[i] != '\t') ++i;
+    const size_t localEnd = i;
+    const char *colon = nullptr;
+    for (size_t k = localStart; k < localEnd; ++k) {
+        if (line[k] == ':') colon = line + k;
+    }
+    if (!colon || static_cast<size_t>((line + localEnd) - (colon + 1)) != 4u) return false;
+    unsigned parsed = 0;
+    for (size_t k = 0; k < 4u; ++k) {
+        unsigned nib = 0;
+        if (!hexNibble(colon[1 + k], &nib)) return false;
+        parsed = (parsed << 4u) | nib;
+    }
+    if (parsed != targetPort) return false;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    while (i < len && line[i] != ' ' && line[i] != '\t') ++i; // rem_address
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) ++i;
+    if (i + 2u > len) return false;
+    unsigned s0 = 0, s1 = 0;
+    if (!hexNibble(line[i], &s0) || !hexNibble(line[i + 1], &s1)) return false;
+    return ((s0 << 4u) | s1) == 0x0Au; // TCP_LISTEN
+}
+
+static NmmpCheckStatus scanProcNetTcpFile(const char *path, uint16_t port) {
+#if defined(__aarch64__)
+    const long fdLong = nmmpRawOpenAt(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+    if (fdLong < 0) {
+        const long err = -fdLong;
+        return (err == EACCES || err == EPERM || err == ENOENT)
+                ? NMMP_CHECK_NOT_APPLICABLE : NMMP_CHECK_UNKNOWN;
+    }
+    const int fd = static_cast<int>(fdLong);
+#else
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return (errno == EACCES || errno == EPERM || errno == ENOENT)
+                ? NMMP_CHECK_NOT_APPLICABLE : NMMP_CHECK_UNKNOWN;
+    }
+#endif
+    char buf[4096];
+    char line[512];
+    size_t lineLen = 0;
+    bool overflow = false;
+    bool matched = false;
+    bool readError = false;
+    for (;;) {
+        long n;
+        unsigned eintr = 0;
+        do {
+#if defined(__aarch64__)
+            n = nmmpRawRead(fd, buf, sizeof(buf));
+#else
+            n = read(fd, buf, sizeof(buf));
+            if (n < 0) n = -errno;
+#endif
+        } while (n == -EINTR && ++eintr <= 64);
+        if (n < 0) { readError = true; break; }
+        if (n == 0) break;
+        for (long i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                if (!overflow && tcpLineMatchesListenPort(line, lineLen, port)) {
+                    matched = true;
+                    break;
+                }
+                lineLen = 0;
+                overflow = false;
+            } else if (!overflow) {
+                if (lineLen + 1 < sizeof(line)) line[lineLen++] = buf[i];
+                else overflow = true;
+            }
+        }
+        if (matched) break;
+    }
+    if (!matched && !readError && lineLen && !overflow
+            && tcpLineMatchesListenPort(line, lineLen, port)) {
+        matched = true;
+    }
+#if defined(__aarch64__)
+    nmmpRawClose(fd);
+#else
+    close(fd);
+#endif
+    if (matched) return NMMP_CHECK_SIGNAL;
+    return readError ? NMMP_CHECK_UNKNOWN : NMMP_CHECK_PASS;
+}
+
+static pthread_mutex_t gMemWatchLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t gMemWatchThread;
+static bool gMemWatchRunning = false;
+static bool gMemWatchStopping = false;
+static int gMemWatchInotifyFd = -1;
+static int gMemWatchStopPipe[2] = {-1, -1};
+static void (*gMemWatchCallback)(void) = nullptr;
+
+static void closeMemWatchFdsLocked(void) {
+#if defined(__aarch64__)
+    if (gMemWatchInotifyFd >= 0) nmmpRawClose(gMemWatchInotifyFd);
+    if (gMemWatchStopPipe[0] >= 0) nmmpRawClose(gMemWatchStopPipe[0]);
+    if (gMemWatchStopPipe[1] >= 0) nmmpRawClose(gMemWatchStopPipe[1]);
+#else
+    if (gMemWatchInotifyFd >= 0) close(gMemWatchInotifyFd);
+    if (gMemWatchStopPipe[0] >= 0) close(gMemWatchStopPipe[0]);
+    if (gMemWatchStopPipe[1] >= 0) close(gMemWatchStopPipe[1]);
+#endif
+    gMemWatchInotifyFd = -1;
+    gMemWatchStopPipe[0] = -1;
+    gMemWatchStopPipe[1] = -1;
+    gMemWatchCallback = nullptr;
+}
+
+static void *procMemWatchLoop(void *) {
+    const int inotifyFd = gMemWatchInotifyFd;
+    const int stopFd = gMemWatchStopPipe[0];
+    void (*const cb)(void) = gMemWatchCallback;
+
+    struct pollfd fds[2];
+    fds[0].fd = inotifyFd;
+    fds[0].events = POLLIN;
+    fds[1].fd = stopFd;
+    fds[1].events = POLLIN;
+
+    bool triggered = false;
+    for (;;) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+#if defined(__aarch64__)
+        const long ready = nmmpRawPpoll(fds, 2, nullptr, nullptr, 0);
+        if (ready < 0) {
+            if (ready == -EINTR) continue;
+            break;
+        }
+#else
+        const int ready = poll(fds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+#endif
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+            break;
+        }
+        if (fds[0].revents & POLLIN) {
+            alignas(struct inotify_event) char eventBuf[1024];
+#if defined(__aarch64__)
+            const long n = nmmpRawRead(inotifyFd, eventBuf, sizeof(eventBuf));
+            const bool retryable = (n == -EAGAIN || n == -EINTR);
+#else
+            const ssize_t n = read(inotifyFd, eventBuf, sizeof(eventBuf));
+            const bool retryable = (n < 0 && (errno == EAGAIN || errno == EINTR));
+#endif
+            if (n > 0) {
+                ssize_t offset = 0;
+                while (offset + static_cast<ssize_t>(sizeof(struct inotify_event)) <= n) {
+                    const auto *ev = reinterpret_cast<const struct inotify_event *>(eventBuf + offset);
+                    if (ev->mask & (IN_OPEN | IN_ACCESS)) {
+                        triggered = true;
+                        break;
+                    }
+                    offset += static_cast<ssize_t>(sizeof(struct inotify_event) + ev->len);
+                }
+                if (triggered) break;
+            } else if (n < 0 && !retryable) {
+                break;
+            }
+        }
+        if (fds[0].revents & (POLLERR | POLLNVAL)) {
+            break;
+        }
+    }
+    if (triggered && cb) {
+        cb();
+    }
+    pthread_mutex_lock(&gMemWatchLock);
+    if (!gMemWatchStopping) {
+        pthread_detach(pthread_self());
+        closeMemWatchFdsLocked();
+        gMemWatchRunning = false;
+    }
+    pthread_mutex_unlock(&gMemWatchLock);
+    return nullptr;
+}
+} // namespace
+
+NmmpCheckStatus nmmpCheckProcNetTcpPort(uint16_t port) {
+    if (!port) return NMMP_CHECK_NOT_APPLICABLE;
+    // XOR 0x5a: "/proc/net/tcp", "/proc/net/tcp6"
+    static const volatile uint8_t kTcpPath[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x34,0x3f,0x2e,0x75,0x2e,0x39,0x2a
+    };
+    static const volatile uint8_t kTcp6Path[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x34,0x3f,0x2e,0x75,0x2e,0x39,0x2a,0x6c
+    };
+    char path[sizeof(kTcp6Path) + 1];
+    decodeText(kTcpPath, sizeof(kTcpPath), path);
+    const NmmpCheckStatus tcp4 = scanProcNetTcpFile(path, port);
+    std::memset(path, 0, sizeof(path));
+    if (tcp4 == NMMP_CHECK_SIGNAL) return NMMP_CHECK_SIGNAL;
+
+    decodeText(kTcp6Path, sizeof(kTcp6Path), path);
+    const NmmpCheckStatus tcp6 = scanProcNetTcpFile(path, port);
+    std::memset(path, 0, sizeof(path));
+    if (tcp6 == NMMP_CHECK_SIGNAL) return NMMP_CHECK_SIGNAL;
+
+    if (tcp4 == NMMP_CHECK_PASS || tcp6 == NMMP_CHECK_PASS) return NMMP_CHECK_PASS;
+    if (tcp4 == NMMP_CHECK_UNKNOWN || tcp6 == NMMP_CHECK_UNKNOWN) return NMMP_CHECK_UNKNOWN;
+    return NMMP_CHECK_NOT_APPLICABLE;
+}
+
+void nmmpStartProcMemWatcher(void (*onTamper)(void)) {
+#if !defined(__ANDROID__) || !defined(__aarch64__)
+    (void)onTamper;
+    return;
+#else
+    if (!onTamper) return;
+    if (android_get_device_api_level() > 28) return;
+    pthread_mutex_lock(&gMemWatchLock);
+    if (gMemWatchRunning || gMemWatchStopping) {
+        pthread_mutex_unlock(&gMemWatchLock);
+        return;
+    }
+    const long inotifyFdLong = nmmpRawInotifyInit1(IN_NONBLOCK | IN_CLOEXEC);
+    if (inotifyFdLong < 0) {
+        pthread_mutex_unlock(&gMemWatchLock);
+        return;
+    }
+    const int inotifyFd = static_cast<int>(inotifyFdLong);
+    const long pid = nmmpRawGetpid();
+    const long tid = nmmpRawGettid();
+    if (pid <= 0) {
+        nmmpRawClose(inotifyFd);
+        pthread_mutex_unlock(&gMemWatchLock);
+        return;
+    }
+    // XOR 0x5a: "/proc/%d/mem", "/proc/%d/pagemap", "/proc/%d/task/%d/mem"
+    static const volatile uint8_t kMemFmt[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x7f,0x3e,0x75,0x37,0x3f,0x37
+    };
+    static const volatile uint8_t kPagemapFmt[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x7f,0x3e,0x75,0x2a,0x3b,0x3d,0x3f,0x37,0x3b,0x2a
+    };
+    static const volatile uint8_t kTaskMemFmt[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x7f,0x3e,0x75,0x2e,0x3b,0x29,0x31,0x75,0x7f,0x3e,
+            0x75,0x37,0x3f,0x37
+    };
+    char fmt[32];
+    char watchPath[80];
+    unsigned watched = 0;
+
+    decodeText(kMemFmt, sizeof(kMemFmt), fmt);
+    std::snprintf(watchPath, sizeof(watchPath), fmt, static_cast<int>(pid));
+    if (nmmpRawInotifyAddWatch(inotifyFd, watchPath, IN_OPEN | IN_ACCESS) >= 0) ++watched;
+    std::memset(watchPath, 0, sizeof(watchPath));
+
+    decodeText(kPagemapFmt, sizeof(kPagemapFmt), fmt);
+    std::snprintf(watchPath, sizeof(watchPath), fmt, static_cast<int>(pid));
+    if (nmmpRawInotifyAddWatch(inotifyFd, watchPath, IN_OPEN | IN_ACCESS) >= 0) ++watched;
+    std::memset(watchPath, 0, sizeof(watchPath));
+
+    decodeText(kTaskMemFmt, sizeof(kTaskMemFmt), fmt);
+    std::snprintf(watchPath, sizeof(watchPath), fmt, static_cast<int>(pid), static_cast<int>(pid));
+    if (nmmpRawInotifyAddWatch(inotifyFd, watchPath, IN_OPEN | IN_ACCESS) >= 0) ++watched;
+    if (tid > 0 && tid != pid) {
+        std::snprintf(watchPath, sizeof(watchPath), fmt, static_cast<int>(pid), static_cast<int>(tid));
+        if (nmmpRawInotifyAddWatch(inotifyFd, watchPath, IN_OPEN | IN_ACCESS) >= 0) ++watched;
+    }
+    std::memset(watchPath, 0, sizeof(watchPath));
+    std::memset(fmt, 0, sizeof(fmt));
+
+    if (!watched) {
+        nmmpRawClose(inotifyFd);
+        pthread_mutex_unlock(&gMemWatchLock);
+        return;
+    }
+    int stopPipe[2] = {-1, -1};
+    if (nmmpRawPipe2(stopPipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        nmmpRawClose(inotifyFd);
+        pthread_mutex_unlock(&gMemWatchLock);
+        return;
+    }
+    gMemWatchInotifyFd = inotifyFd;
+    gMemWatchStopPipe[0] = stopPipe[0];
+    gMemWatchStopPipe[1] = stopPipe[1];
+    gMemWatchCallback = onTamper;
+    if (pthread_create(&gMemWatchThread, nullptr, procMemWatchLoop, nullptr) == 0) {
+        gMemWatchRunning = true;
+    } else {
+        closeMemWatchFdsLocked();
+    }
+    pthread_mutex_unlock(&gMemWatchLock);
+#endif
+}
+
+void nmmpStopProcMemWatcher(void) {
+    pthread_mutex_lock(&gMemWatchLock);
+    if (!gMemWatchRunning || gMemWatchStopping
+            || pthread_equal(pthread_self(), gMemWatchThread)) {
+        pthread_mutex_unlock(&gMemWatchLock);
+        return;
+    }
+    gMemWatchStopping = true;
+    const int wakeFd = gMemWatchStopPipe[1];
+    const pthread_t thread = gMemWatchThread;
+    pthread_mutex_unlock(&gMemWatchLock);
+    if (wakeFd >= 0) {
+        const uint8_t b = 1;
+#if defined(__aarch64__)
+        (void)nmmpRawWrite(wakeFd, &b, 1);
+#else
+        (void)write(wakeFd, &b, 1);
+#endif
+    }
+    pthread_join(thread, nullptr);
+    pthread_mutex_lock(&gMemWatchLock);
+    closeMemWatchFdsLocked();
+    gMemWatchRunning = false;
+    gMemWatchStopping = false;
+    pthread_mutex_unlock(&gMemWatchLock);
 }

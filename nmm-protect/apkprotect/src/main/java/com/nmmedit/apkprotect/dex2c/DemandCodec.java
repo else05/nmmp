@@ -128,18 +128,86 @@ public final class DemandCodec {
         long tag = tag(descriptor);
         long methodSeed = seed(root, id, tag, method.getImplementation().getRegisterCount(), ins);
         byte[] encoded = transformCode(plain, methodSeed, boundaries);
-        MethodCodec codec = new MethodCodec(methodSeed);
-        byte[] encodedTries = codec.transform(tries, 0, ReaderFormats.TRIES);
+        byte[] encodedTries = transformDomain(tries, methodSeed, ReaderFormats.TRIES);
         require(Arrays.equals(plain, transformCode(encoded, methodSeed, boundaries)), descriptor, "code roundtrip mismatch");
-        require(Arrays.equals(tries, codec.transform(encodedTries, 0, ReaderFormats.TRIES)), descriptor, "tries roundtrip mismatch");
+        require(Arrays.equals(tries, transformDomain(encodedTries, methodSeed, ReaderFormats.TRIES)), descriptor, "tries roundtrip mismatch");
         return new Encoded(encoded, encodedTries, boundaries, tag);
+    }
+    private static final int[] PAYLOAD_SBOX = {
+            0x0c, 0x05, 0x06, 0x0b, 0x09, 0x00, 0x0a, 0x0d,
+            0x03, 0x0e, 0x0f, 0x08, 0x04, 0x07, 0x01, 0x02
+    };
+    public static long keyBlock(long seed, int domain, long block) {
+        switch (domain) {
+            case ReaderFormats.FETCH: {
+                long x = seed ^ (block * 0x9fb21c651e98df25L) ^ 0x2545f4914f6cdd1dL;
+                x ^= Long.rotateLeft(x, 49) ^ Long.rotateLeft(x, 24);
+                x *= 0x9fb21c651e98df25L;
+                x ^= x >>> 28;
+                x *= 0x9fb21c651e98df25L;
+                return x ^ (x >>> 28);
+            }
+            case ReaderFormats.OPERAND: {
+                int blk = (int) block;
+                int a = ((int) seed) ^ blk ^ 0x61707865;
+                int b = ((int) (seed >>> 32)) ^ (blk * 0x9e3779b1) ^ 0x3320646e;
+                for (int r = 0; r < 3; ++r) {
+                    a += b; b = Integer.rotateLeft(b ^ a, 16);
+                    b += a ^ 0x79622d32; a = Integer.rotateLeft(a ^ b, 12);
+                    a += b; b = Integer.rotateLeft(b ^ a, 8);
+                    b += a ^ 0x6b206574; a = Integer.rotateLeft(a ^ b, 7);
+                }
+                return Integer.toUnsignedLong(a) | (Integer.toUnsignedLong(b) << 32);
+            }
+            case ReaderFormats.WIDE: {
+                int blk = (int) block;
+                int l = ((int) (seed ^ 0xa0761d6478bd642fL)) + blk;
+                int r = ((int) ((seed >>> 32) ^ 0xe7037ed1a0b428dbL)) ^ (blk << 7);
+                for (int i = 0; i < 4; ++i) {
+                    int f = (r ^ 0x85ebca6b) * 0xc2b2ae35;
+                    f = Integer.rotateLeft(f ^ (f >>> 15), 13) + (i * 0x27d4eb2d);
+                    int next = l ^ f;
+                    l = r; r = next;
+                }
+                return Integer.toUnsignedLong(l) | (Integer.toUnsignedLong(r) << 32);
+            }
+            case ReaderFormats.PAYLOAD: {
+                long x = seed ^ (block * 0xd6e8feb86659fd93L) ^ 0x517cc1b727220a95L;
+                for (int round = 0; round < 2; ++round) {
+                    long s = 0;
+                    for (int n = 0; n < 16; ++n) {
+                        s |= ((long) PAYLOAD_SBOX[(int) ((x >>> (n * 4)) & 0xfL)]) << (n * 4);
+                    }
+                    x = Long.rotateLeft(s, 19) ^ (s * 0x9e3779b185ebca87L);
+                    x ^= x >>> 29;
+                }
+                return x;
+            }
+            case ReaderFormats.TRIES:
+            default: {
+                long x = (seed + 0x9e3779b97f4a7c15L) ^ (block * 0x6c8e9cf570932bd5L);
+                x ^= x >>> 12; x ^= x << 25; x ^= x >>> 27;
+                x *= 0x2545f4914f6cdd1dL;
+                x = Long.rotateLeft(x, 31) + seed;
+                return x ^ (x >>> 32);
+            }
+        }
+    }
+    public static byte[] transformDomain(byte[] source, long seed, int domain) {
+        byte[] output = new byte[source.length];
+        for (int pos = 0; pos < source.length;) {
+            long ks = keyBlock(seed, domain, pos >>> 3);
+            for (int lane = pos & 7; lane < 8 && pos < source.length; ++lane, ++pos) {
+                output[pos] = (byte) ((source[pos] & 0xff) ^ (int) ((ks >>> (lane * 8)) & 0xff));
+            }
+        }
+        return output;
     }
     public static byte[] transformCode(byte[] source, long seed, byte[] boundaries) {
         byte[] output = source.clone();
-        // Build-time only: independently materialize each domain, then select the matching byte.
-        MethodCodec codec = new MethodCodec(seed);
+        // Build-time only: independently materialize each heterogeneous domain, then select the matching byte.
         for (int domain = ReaderFormats.FETCH; domain <= ReaderFormats.PAYLOAD; ++domain) {
-            byte[] transformed = codec.transform(source, 0, domain);
+            byte[] transformed = transformDomain(source, seed, domain);
             for (int pos = 0; pos < source.length; ++pos) {
                 int kind = kind(boundaries, pos / 2);
                 if (kind == 0) kind = ReaderFormats.PAYLOAD;

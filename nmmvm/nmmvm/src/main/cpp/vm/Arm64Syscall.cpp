@@ -74,6 +74,48 @@ static long rawSyscall4(long number,
     return x0;
 }
 
+static long rawSyscall5(long number,
+                        long argument0,
+                        long argument1,
+                        long argument2,
+                        long argument3,
+                        long argument4) {
+    register long x0 __asm__("x0") = argument0;
+    register long x1 __asm__("x1") = argument1;
+    register long x2 __asm__("x2") = argument2;
+    register long x3 __asm__("x3") = argument3;
+    register long x4 __asm__("x4") = argument4;
+    register long x8 __asm__("x8") = number;
+    __asm__ volatile(
+            "svc #0"
+            : "+r"(x0)
+            : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+            : "memory", "cc");
+    return x0;
+}
+
+static long rawSyscall6(long number,
+                        long argument0,
+                        long argument1,
+                        long argument2,
+                        long argument3,
+                        long argument4,
+                        long argument5) {
+    register long x0 __asm__("x0") = argument0;
+    register long x1 __asm__("x1") = argument1;
+    register long x2 __asm__("x2") = argument2;
+    register long x3 __asm__("x3") = argument3;
+    register long x4 __asm__("x4") = argument4;
+    register long x5 __asm__("x5") = argument5;
+    register long x8 __asm__("x8") = number;
+    __asm__ volatile(
+            "svc #0"
+            : "+r"(x0)
+            : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+            : "memory", "cc");
+    return x0;
+}
+
 #endif
 
 static int inspectMapsLine(char *line,
@@ -83,23 +125,43 @@ static int inspectMapsLine(char *line,
                            size_t pathSize,
                            bool *found) {
     line[length] = '\0';
-    const char prefix[] = "/data/app/";
-    const char suffix[] = "/base.apk";
+    static const volatile uint8_t kDataAppPrefix[] = {
+            0x75,0x3e,0x3b,0x2e,0x3b,0x75,0x3b,0x2a,0x2a,0x75
+    };
+    static const volatile uint8_t kBaseApkSuffix[] = {
+            0x75,0x38,0x3b,0x29,0x3f,0x74,0x3b,0x2a,0x31
+    };
+    char prefix[sizeof(kDataAppPrefix) + 1];
+    char suffix[sizeof(kBaseApkSuffix) + 1];
+    for (size_t i = 0; i < sizeof(kDataAppPrefix); ++i) prefix[i] = static_cast<char>(kDataAppPrefix[i] ^ 0x5a);
+    prefix[sizeof(kDataAppPrefix)] = '\0';
+    for (size_t i = 0; i < sizeof(kBaseApkSuffix); ++i) suffix[i] = static_cast<char>(kBaseApkSuffix[i] ^ 0x5a);
+    suffix[sizeof(kBaseApkSuffix)] = '\0';
     const char *candidate = std::strstr(line, prefix);
-    if (candidate == nullptr) return 0;
-    if (candidate != line && candidate[-1] != ' ' && candidate[-1] != '\t') return 0;
+    const size_t prefixSize = sizeof(kDataAppPrefix);
+    std::memset(prefix, 0, sizeof(prefix));
+    if (candidate == nullptr) {
+        std::memset(suffix, 0, sizeof(suffix));
+        return 0;
+    }
+    if (candidate != line && candidate[-1] != ' ' && candidate[-1] != '\t') {
+        std::memset(suffix, 0, sizeof(suffix));
+        return 0;
+    }
 
-    const size_t prefixSize = sizeof(prefix) - 1;
     const size_t packageSize = std::strlen(packageName);
     const char *directory = candidate + prefixSize;
     if (std::strncmp(directory, packageName, packageSize) != 0
         || directory[packageSize] != '-') {
+        std::memset(suffix, 0, sizeof(suffix));
         return 0;
     }
     const char *pathSuffix = std::strchr(directory + packageSize + 1, '/');
-    if (pathSuffix == nullptr
-        || pathSuffix == directory + packageSize + 1
-        || std::strcmp(pathSuffix, suffix) != 0) {
+    const bool suffixOk = pathSuffix != nullptr
+            && pathSuffix != directory + packageSize + 1
+            && std::strcmp(pathSuffix, suffix) == 0;
+    std::memset(suffix, 0, sizeof(suffix));
+    if (!suffixOk) {
         return 0;
     }
 
@@ -214,6 +276,103 @@ long nmmpRawGetpid(void) {
 #if defined(__aarch64__)
     return rawSyscall0(__NR_getpid);
 #else
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawGettid(void) {
+#if defined(__aarch64__)
+    return rawSyscall0(__NR_gettid);
+#else
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawGetuid(void) {
+#if defined(__aarch64__)
+    return rawSyscall0(__NR_getuid);
+#else
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawInotifyInit1(int flags) {
+#if defined(__aarch64__)
+    return rawSyscall1(__NR_inotify_init1, flags);
+#else
+    (void) flags;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawInotifyAddWatch(int fd, const char *path, uint32_t mask) {
+#if defined(__aarch64__)
+    return rawSyscall3(__NR_inotify_add_watch, fd, reinterpret_cast<long>(path), mask);
+#else
+    (void) fd;
+    (void) path;
+    (void) mask;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawPipe2(int fds[2], int flags) {
+#if defined(__aarch64__)
+    return rawSyscall2(__NR_pipe2, reinterpret_cast<long>(fds), flags);
+#else
+    (void) fds;
+    (void) flags;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawPpoll(struct pollfd *fds, unsigned long nfds,
+                  const struct timespec *timeout, const void *sigmask, size_t sigsetsize) {
+#if defined(__aarch64__)
+    return rawSyscall5(__NR_ppoll,
+                       reinterpret_cast<long>(fds),
+                       static_cast<long>(nfds),
+                       reinterpret_cast<long>(timeout),
+                       reinterpret_cast<long>(sigmask),
+                       static_cast<long>(sigsetsize));
+#else
+    (void) fds;
+    (void) nfds;
+    (void) timeout;
+    (void) sigmask;
+    (void) sigsetsize;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawMmap(void *addr, size_t length, int prot, int flags, int fd, int64_t offset) {
+#if defined(__aarch64__)
+    return rawSyscall6(__NR_mmap,
+                       reinterpret_cast<long>(addr),
+                       static_cast<long>(length),
+                       prot,
+                       flags,
+                       fd,
+                       static_cast<long>(offset));
+#else
+    (void) addr;
+    (void) length;
+    (void) prot;
+    (void) flags;
+    (void) fd;
+    (void) offset;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawMunmap(void *addr, size_t length) {
+#if defined(__aarch64__)
+    return rawSyscall2(__NR_munmap,
+                       reinterpret_cast<long>(addr),
+                       static_cast<long>(length));
+#else
+    (void) addr;
+    (void) length;
     return -ENOSYS;
 #endif
 }

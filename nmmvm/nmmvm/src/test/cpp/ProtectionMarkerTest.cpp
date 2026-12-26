@@ -95,5 +95,30 @@ int main() {
     CHECK(chmod(blockedRoot, 0700) == 0);
     CHECK(nftw(blockedRoot, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     CHECK(nftw(internalRoot, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+
+    // Self-heal + per-device unique paths:
+    // 1. Deleting external copy while internal copy remains -> present() returns true AND resurrects external copy.
+    // 2. Different device salts produce completely distinct hidden filenames.
+    char healExtTemplate[] = "/tmp/nmmp-marker-heal-ext-XXXXXX";
+    char healIntTemplate[] = "/tmp/nmmp-marker-heal-int-XXXXXX";
+    const char *healExt = mkdtemp(healExtTemplate);
+    const char *healInt = mkdtemp(healIntTemplate);
+    CHECK(healExt && healInt);
+    snprintf(pkgDir, sizeof(pkgDir), "%s/%s", healInt, packageName);
+    CHECK(mkdir(pkgDir, 0700) == 0);
+    CHECK(nmmpProtectionMarkerPersistWithDeviceSaltForTest(healExt, healInt, packageName, "CAR-SN-001"));
+    CHECK(nmmpProtectionMarkerPresentWithDeviceSaltForTest(healExt, healInt, packageName, "CAR-SN-001"));
+    // Another headunit with a different serial must NOT match CAR-SN-001's marker.
+    CHECK(!nmmpProtectionMarkerPresentWithDeviceSaltForTest(healExt, healInt, packageName, "CAR-SN-002"));
+    // Wipe external storage completely; internal copy survives and present() must resurrect external copy.
+    CHECK(nftw(healExt, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    CHECK(mkdir(healExt, 0700) == 0);
+    CHECK(nmmpProtectionMarkerPresentWithDeviceSaltForTest(healExt, healInt, packageName, "CAR-SN-001"));
+    // Now wipe internal storage; the resurrected external copy must keep the ban active and re-create internal copy.
+    CHECK(nftw(pkgDir, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    CHECK(mkdir(pkgDir, 0700) == 0);
+    CHECK(nmmpProtectionMarkerPresentWithDeviceSaltForTest(healExt, healInt, packageName, "CAR-SN-001"));
+    CHECK(nftw(healExt, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    CHECK(nftw(healInt, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     return 0;
 }

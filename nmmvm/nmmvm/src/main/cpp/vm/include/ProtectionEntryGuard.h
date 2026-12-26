@@ -2,8 +2,37 @@
 #define NMMP_PROTECTION_ENTRY_GUARD_H
 #include <stdint.h>
 #include <time.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <asm/unistd.h>
+#endif
 #include "CheckLog.h"
-#define NMMP_ENTRY_GUARD_COUNT 14
+
+static inline uint64_t nmmpMonotonicNanosHw(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    uint64_t cnt = 0;
+    uint64_t freq = 0;
+    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(cnt));
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    if (freq != 0) {
+        const uint64_t ns = (uint64_t)(((unsigned __int128)cnt * UINT64_C(1000000000)) / freq);
+        return ns ? ns : UINT64_C(1);
+    }
+    struct timespec ts = {0, 0};
+    register long x0 __asm__("x0") = CLOCK_MONOTONIC;
+    register long x1 __asm__("x1") = (long)&ts;
+    register long x8 __asm__("x8") = __NR_clock_gettime;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+    if (x0 != 0) return 0;
+    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+#else
+    struct timespec ts = {0, 0};
+    return clock_gettime(CLOCK_MONOTONIC, &ts) == 0
+            ? (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec
+            : 0;
+#endif
+}
+
+#define NMMP_ENTRY_GUARD_COUNT 15
 #define NMMP_ENTRY_GUARD_BYTES 32
 typedef struct {
     uintptr_t addresses[NMMP_ENTRY_GUARD_COUNT];
@@ -33,9 +62,8 @@ extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
             && nmmpBaseline \
             && !__atomic_load_n(&nmmpGuard->failed, __ATOMIC_ACQUIRE); \
     if (allowed) { \
-        struct timespec nmmpTime = {0, 0}; \
-        if (clock_gettime(CLOCK_MONOTONIC, &nmmpTime) == 0) { \
-            uint64_t nmmpNow = (uint64_t)nmmpTime.tv_sec * UINT64_C(1000000000) + nmmpTime.tv_nsec; \
+        uint64_t nmmpNow = nmmpMonotonicNanosHw(); \
+        if (nmmpNow != 0) { \
             uint64_t nmmpLast = __atomic_load_n(&nmmpGuard->completed, __ATOMIC_ACQUIRE); \
             uint32_t nmmpIdle = 0; \
             if ((!nmmpLast || nmmpNow < nmmpLast || nmmpNow - nmmpLast >= UINT64_C(5000000000)) \
@@ -52,8 +80,8 @@ extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
                         NMMP_CHECK_LOG("entry_guard point=%u status=%s", nmmpI, nmmpDifference ? "MODIFIED" : "PASS"); \
                     } \
                     if (nmmpChanged) __atomic_store_n(&nmmpGuard->failed, 1, __ATOMIC_RELEASE); \
-                    if (clock_gettime(CLOCK_MONOTONIC, &nmmpTime) == 0) \
-                        nmmpNow = (uint64_t)nmmpTime.tv_sec * UINT64_C(1000000000) + nmmpTime.tv_nsec; \
+                    const uint64_t nmmpAfter = nmmpMonotonicNanosHw(); \
+                    if (nmmpAfter != 0) nmmpNow = nmmpAfter; \
                     __atomic_store_n(&nmmpGuard->completed, nmmpNow, __ATOMIC_RELEASE); \
                 } \
                 __atomic_store_n(&nmmpGuard->busy, 0, __ATOMIC_RELEASE); \

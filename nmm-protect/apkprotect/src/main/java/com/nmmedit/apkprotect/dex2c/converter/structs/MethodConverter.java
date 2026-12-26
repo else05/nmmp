@@ -63,8 +63,9 @@ public class MethodConverter {
         return new ImmutableMethod(
                 method.getDefiningClass(),
                 method.getName(),
-                // 因为方法实现被去掉,不删除参数annotation之类会导致生成的dex有问题
-                removeAnnotation(method.getParameters()),
+                // Native methods have no code_item/debug_info_item: drop parameter names,
+                // but preserve runtime parameter annotations for reflection/DI frameworks.
+                stripParameterNames(method.getParameters()),
                 method.getReturnType(),
                 //添加native标识
                 method.getAccessFlags() | AccessFlags.NATIVE.getValue(),
@@ -166,9 +167,19 @@ public class MethodConverter {
         return new Pair<>(Arrays.asList(method1, shellNativeMethod), implNativeMethod);
     }
 
-    // 删除参数的annotation
+    private static List<? extends MethodParameter> stripParameterNames(List<? extends MethodParameter> parameters) {
+        final ArrayList<EmptyAnnotationMethodParameter> newParameters = new ArrayList<>(parameters.size());
+        for (MethodParameter parameter : parameters) {
+            newParameters.add(new EmptyAnnotationMethodParameter(
+                    parameter.getType(),
+                    parameter.getAnnotations()));
+        }
+        return newParameters;
+    }
+
+    // 删除合成私有辅助方法的参数annotation及名称
     private static List<? extends MethodParameter> removeAnnotation(List<? extends MethodParameter> parameters) {
-        final ArrayList<EmptyAnnotationMethodParameter> newParameters = new ArrayList<>();
+        final ArrayList<EmptyAnnotationMethodParameter> newParameters = new ArrayList<>(parameters.size());
         for (MethodParameter parameter : parameters) {
             newParameters.add(new EmptyAnnotationMethodParameter(parameter.getType()));
         }

@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
     check(nmmp_map_image(data, length, &module) != 0 && !module, "unaligned INIT_ARRAY accepted");
     free(data);
     for (int kind = 1; kind <= 3; ++kind) {
-        int points = kind == 1 ? 3 : kind == 2 ? 1 : 7;
+        int points = kind == 1 ? 3 : kind == 2 ? 1 : 5;
         for (int point = 1; point <= points; ++point) {
             data = copy(original, length);
             nmmp_test_failure = kind; nmmp_test_fail_at = point; nmmp_test_calls = 0;

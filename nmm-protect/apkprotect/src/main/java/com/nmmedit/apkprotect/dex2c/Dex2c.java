@@ -19,6 +19,7 @@ import com.nmmedit.apkprotect.dex2c.converter.instructionrewriter.InstructionRew
 import com.nmmedit.apkprotect.dex2c.converter.structs.MethodConverter;
 import com.nmmedit.apkprotect.dex2c.converter.structs.MyClassDef;
 import com.nmmedit.apkprotect.dex2c.converter.structs.RegisterNativesCallerClassDef;
+import com.nmmedit.apkprotect.dex2c.converter.structs.RegisterNativesUtilClassDef;
 import com.nmmedit.apkprotect.dex2c.converter.structs.ApplicationInitClassDef;
 import com.nmmedit.apkprotect.dex2c.filters.ClassAndMethodFilter;
 import com.nmmedit.apkprotect.dex2c.filters.MethodConversionReporter;
@@ -26,9 +27,11 @@ import com.nmmedit.apkprotect.dex2c.filters.ProguardMappingConfig;
 import com.nmmedit.apkprotect.util.Pair;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -53,6 +56,16 @@ public class Dex2c {
                                                @Nonnull ClassAnalyzer classAnalyzer,
                                                @Nonnull File outDir,
                                                @Nonnull ProtectionContext protectionContext) throws IOException {
+        return handleAllDex(dexFiles, filter, instructionRewriter, classAnalyzer, outDir, protectionContext, null);
+    }
+
+    public static GlobalDexConfig handleAllDex(@Nonnull List<File> dexFiles,
+                                               @Nonnull ClassAndMethodFilter filter,
+                                               @Nonnull InstructionRewriter instructionRewriter,
+                                               @Nonnull ClassAnalyzer classAnalyzer,
+                                               @Nonnull File outDir,
+                                               @Nonnull ProtectionContext protectionContext,
+                                               @Nullable String applicationType) throws IOException {
         if (!outDir.exists()) outDir.mkdirs();
         final GlobalDexConfig globalConfig =
                 new GlobalDexConfig(outDir, protectionContext);
@@ -69,7 +82,8 @@ public class Dex2c {
                     classAnalyzer,
                     instructionRewriter,
                     outDir,
-                    protectionContext);
+                    protectionContext,
+                    applicationType);
 
             matchedClassCount += config.getMatchedClassCount();
             matchedMethodCount += config.getMatchedMethodCount();
@@ -116,13 +130,26 @@ public class Dex2c {
                                       @Nonnull InstructionRewriter instructionRewriter,
                                       @Nonnull File outDir,
                                       @Nonnull ProtectionContext protectionContext) throws IOException {
-        return handleDex(new BufferedInputStream(new FileInputStream(dexFile)),
-                dexFile.getName(),
-                filter,
-                classAnalyzer,
-                instructionRewriter,
-                outDir,
-                protectionContext);
+        return handleDex(dexFile, filter, classAnalyzer, instructionRewriter, outDir, protectionContext, null);
+    }
+
+    public static DexConfig handleDex(@Nonnull File dexFile,
+                                      @Nonnull ClassAndMethodFilter filter,
+                                      @Nonnull ClassAnalyzer classAnalyzer,
+                                      @Nonnull InstructionRewriter instructionRewriter,
+                                      @Nonnull File outDir,
+                                      @Nonnull ProtectionContext protectionContext,
+                                      @Nullable String applicationType) throws IOException {
+        try (InputStream input = new BufferedInputStream(new FileInputStream(dexFile))) {
+            return handleDex(input,
+                    dexFile.getName(),
+                    filter,
+                    classAnalyzer,
+                    instructionRewriter,
+                    outDir,
+                    protectionContext,
+                    applicationType);
+        }
     }
 
     public static DexConfig handleModuleDex(@Nonnull File dexFile,
@@ -160,15 +187,28 @@ public class Dex2c {
                                       @Nonnull InstructionRewriter instructionRewriter,
                                       @Nonnull File outDir,
                                       @Nonnull ProtectionContext protectionContext) throws IOException {
+        return handleDex(dex, dexFileName, filter, classAnalyzer, instructionRewriter, outDir, protectionContext, null);
+    }
+
+    public static DexConfig handleDex(@Nonnull InputStream dex,
+                                      @Nonnull String dexFileName,
+                                      @Nonnull ClassAndMethodFilter filter,
+                                      @Nonnull ClassAnalyzer classAnalyzer,
+                                      @Nonnull InstructionRewriter instructionRewriter,
+                                      @Nonnull File outDir,
+                                      @Nonnull ProtectionContext protectionContext,
+                                      @Nullable String applicationType) throws IOException {
         if (!outDir.exists()) outDir.mkdirs();
         if (filter instanceof ProguardMappingConfig) {
             ((ProguardMappingConfig) filter).setClassAnalyzer(classAnalyzer);
         }
-        DexConfig config = splitDex(dex, dexFileName, filter, classAnalyzer, outDir);
+        DexConfig config = splitDex(dex, dexFileName, filter, classAnalyzer, outDir, applicationType);
 
 
-        final DexBackedDexFile nativeImplDexFile = DexBackedDexFile.fromInputStream(null,
-                new BufferedInputStream(new FileInputStream(config.getImplDexFile())));
+        final DexBackedDexFile nativeImplDexFile;
+        try (InputStream implInput = new BufferedInputStream(new FileInputStream(config.getImplDexFile()))) {
+            nativeImplDexFile = DexBackedDexFile.fromInputStream(null, implInput);
+        }
 
         //根据符号dex生成c代码
         try (Writer nativeCodeWriter = new OutputStreamWriter(
@@ -200,7 +240,8 @@ public class Dex2c {
                                       @Nonnull String dexFileName,
                                       @Nonnull ClassAndMethodFilter filter,
                                       @Nonnull ClassAnalyzer classAnalyzer,
-                                      @Nonnull File outDir) throws IOException {
+                                      @Nonnull File outDir,
+                                      @Nullable String applicationType) throws IOException {
         DexBackedDexFile originDexFile = DexBackedDexFile.fromInputStream(
                 null,
                 dex);
@@ -228,7 +269,11 @@ public class Dex2c {
 
                 // 处理所有需要转换的方法
                 for (Method method : classDef.getMethods()) {
-                    final boolean accepted = filter.acceptMethod(method);
+                    final boolean protectedApplicationAttach = applicationType != null
+                            && applicationType.equals(classDef.getType())
+                            && isAttachBaseContext(method);
+                    final boolean filterAccepted = filter.acceptMethod(method);
+                    final boolean accepted = !protectedApplicationAttach && filterAccepted;
                     if (accepted) {
                         matchedMethodCount++;
                     }
@@ -255,7 +300,15 @@ public class Dex2c {
                         //只有一个具体实现
                         addMethod(implDirectMethods, implVirtualMethods, pair.second);
                     } else {
-                        if (emptyVoidMethod) {
+                        if (protectedApplicationAttach && filterAccepted) {
+                            System.out.printf(
+                                    "[nmmp] 保留 Application.attachBaseContext 在 DEX 中（用于启动初始化）: %s->%s%s%n",
+                                    method.getDefiningClass(),
+                                    method.getName(),
+                                    MyMethodUtil.getMethodSignature(
+                                            method.getParameterTypes(),
+                                            method.getReturnType()));
+                        } else if (emptyVoidMethod) {
                             skippedEmptyMethodCount++;
                             System.out.printf(
                                     "[nmmp] 跳过空方法（保留 DEX）: %s->%s%s%n",
@@ -299,6 +352,13 @@ public class Dex2c {
         //写入符号dex
         nativeImplDexPool.writeTo(new FileDataStore(config.getImplDexFile()));
         return config;
+    }
+
+    private static boolean isAttachBaseContext(Method method) {
+        return "attachBaseContext".equals(method.getName())
+                && method.getParameterTypes().equals(
+                Collections.singletonList(RegisterNativesUtilClassDef.CONTEXT_TYPE))
+                && "V".equals(method.getReturnType());
     }
 
     private static Opcode findUnsupportedOpcode(Method method, ClassAnalyzer classAnalyzer) {

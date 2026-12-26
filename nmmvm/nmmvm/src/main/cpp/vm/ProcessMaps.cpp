@@ -63,7 +63,7 @@ void nmmpParseMaps(NmmpMapsSnapshot *snapshot, NmmpMapsRead read, void *context)
     snapshot->count = snapshot->namesSize = 0;
     snapshot->status = NMMP_MAPS_INVALID;
     if (!read) return;
-    char buffer[4096], line[4096];
+    char buffer[32768], line[4096];
     size_t used = 0, total = 0;
     unsigned interruptions = 0;
     for (;;) {
@@ -98,7 +98,15 @@ void nmmpParseMaps(NmmpMapsSnapshot *snapshot, NmmpMapsRead read, void *context)
 
 void nmmpReadProcessMaps(NmmpMapsSnapshot *snapshot) {
     if (!snapshot) return;
-    const long descriptor = nmmpRawOpenAt(AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    // XOR 0x5a: "/proc/self/maps"
+    static const volatile uint8_t kMapsPath[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x29,0x3f,0x36,0x3c,0x75,0x37,0x3b,0x2a,0x29
+    };
+    char mapsPath[sizeof(kMapsPath) + 1];
+    for (size_t i = 0; i < sizeof(kMapsPath); ++i) mapsPath[i] = static_cast<char>(kMapsPath[i] ^ 0x5a);
+    mapsPath[sizeof(kMapsPath)] = '\0';
+    const long descriptor = nmmpRawOpenAt(AT_FDCWD, mapsPath, O_RDONLY | O_CLOEXEC, 0);
+    std::memset(mapsPath, 0, sizeof(mapsPath));
     if (descriptor < 0) {
         snapshot->count = snapshot->namesSize = 0;
         snapshot->status = NMMP_MAPS_IO_ERROR;

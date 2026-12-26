@@ -3,10 +3,25 @@
 #include "Interp.h"
 #include "DexOpcodes.h"
 #include "Exception.h"
+#include "GlobalCache.h"
 
 static void payloadError(JNIEnv *env, VmReader &reader) {
     reader.fail();
     if (!env->ExceptionCheck()) dvmThrowInternalError(env, "Invalid VM payload");
+}
+
+static jclass cachedPrimitiveArrayClass(char typeCh) {
+    switch (typeCh) {
+        case 'Z': return gVm.arrBooleanClass;
+        case 'B': return gVm.arrByteClass;
+        case 'S': return gVm.arrShortClass;
+        case 'C': return gVm.arrCharClass;
+        case 'I': return gVm.arrIntClass;
+        case 'F': return gVm.arrFloatClass;
+        case 'J': return gVm.arrLongClass;
+        case 'D': return gVm.arrDoubleClass;
+        default: return nullptr;
+    }
 }
 
 s4 dvmInterpHandlePackedSwitch(JNIEnv *env, VmReader &r, int64_t pc, s4 testVal) {
@@ -53,29 +68,36 @@ bool dvmInterpHandleFillArrayData(JNIEnv *env, jarray arrayObj, VmReader &r, int
         payloadError(env, r); return false;
     }
     const char *types = width == 1 ? "ZB" : width == 2 ? "SC" : width == 4 ? "IF" : "JD";
-    bool matched = false;
-    for (unsigned i = 0; i < 2 && !matched; ++i) {
-        char descriptor[] = {'[', types[i], 0};
-        jclass type = env->FindClass(descriptor);
-        if (!type) return false;
-        matched = env->IsInstanceOf(arrayObj, type);
-        env->DeleteLocalRef(type);
-        if (env->ExceptionCheck()) return false;
+    char matchedType = 0;
+    for (unsigned i = 0; i < 2 && !matchedType; ++i) {
+        jclass cached = cachedPrimitiveArrayClass(types[i]);
+        if (cached) {
+            if (env->IsInstanceOf(arrayObj, cached)) matchedType = types[i];
+            if (env->ExceptionCheck()) return false;
+        } else {
+            char descriptor[] = {'[', types[i], 0};
+            jclass type = env->FindClass(descriptor);
+            if (!type) return false;
+            if (env->IsInstanceOf(arrayObj, type)) matchedType = types[i];
+            env->DeleteLocalRef(type);
+            if (env->ExceptionCheck()) return false;
+        }
     }
-    if (!matched) { payloadError(env, r); return false; }
+    if (!matchedType) { payloadError(env, r); return false; }
     jsize length = env->GetArrayLength(arrayObj);
     if (env->ExceptionCheck()) return false;
     if (size > uint32_t(length)) {
         dvmThrowArrayIndexOutOfBoundsException(env, length, size); return false;
     }
-    // Decode before entering the JNI critical region; no JNI calls while pinned.
-    uint8_t batch[256];
+    // Decode in 256-byte chunks and copy via Set<Type>ArrayRegion without GC critical pinning.
+    alignas(8) uint8_t batch[256];
     const uint64_t total = uint64_t(width) * size;
     bool ok = true;
     for (uint64_t pos = 0; pos < total; pos += sizeof(batch)) {
-        size_t count = size_t(total - pos < sizeof(batch) ? total - pos : sizeof(batch));
-        for (size_t i = 0; i < count; ++i) batch[i] = r.payloadByte(uint64_t(pc) * 2 + 8 + pos + i);
-        if (r.failed()) { payloadError(env, r); ok = false; break; }
+        const size_t count = size_t(total - pos < sizeof(batch) ? total - pos : sizeof(batch));
+        if (!r.payloadBytes(uint64_t(pc) * 2 + 8 + pos, batch, count)) {
+            payloadError(env, r); ok = false; break;
+        }
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
         for (size_t i = 0; i < count; i += width)
             for (size_t j = 0; j < width / 2; ++j) {
@@ -83,11 +105,20 @@ bool dvmInterpHandleFillArrayData(JNIEnv *env, jarray arrayObj, VmReader &r, int
                 batch[i + width - 1 - j] = t;
             }
 #endif
-        void *dst = env->GetPrimitiveArrayCritical(arrayObj, nullptr);
-        if (!dst) { ok = false; break; }
-        std::memcpy(static_cast<uint8_t *>(dst) + pos, batch, count);
-        env->ReleasePrimitiveArrayCritical(arrayObj, dst, 0);
-        if (env->ExceptionCheck()) { ok = false; break; }
+        const jsize elemStart = static_cast<jsize>(pos / width);
+        const jsize elemCount = static_cast<jsize>(count / width);
+        switch (matchedType) {
+            case 'Z': env->SetBooleanArrayRegion(reinterpret_cast<jbooleanArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jboolean *>(batch)); break;
+            case 'B': env->SetByteArrayRegion(reinterpret_cast<jbyteArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jbyte *>(batch)); break;
+            case 'S': env->SetShortArrayRegion(reinterpret_cast<jshortArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jshort *>(batch)); break;
+            case 'C': env->SetCharArrayRegion(reinterpret_cast<jcharArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jchar *>(batch)); break;
+            case 'I': env->SetIntArrayRegion(reinterpret_cast<jintArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jint *>(batch)); break;
+            case 'F': env->SetFloatArrayRegion(reinterpret_cast<jfloatArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jfloat *>(batch)); break;
+            case 'J': env->SetLongArrayRegion(reinterpret_cast<jlongArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jlong *>(batch)); break;
+            case 'D': env->SetDoubleArrayRegion(reinterpret_cast<jdoubleArray>(arrayObj), elemStart, elemCount, reinterpret_cast<const jdouble *>(batch)); break;
+            default: ok = false; break;
+        }
+        if (!ok || env->ExceptionCheck()) { ok = false; break; }
     }
     volatile uint8_t *wipe = batch;
     for (size_t i = 0; i < sizeof(batch); ++i) wipe[i] = 0;

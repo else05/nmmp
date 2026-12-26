@@ -104,8 +104,8 @@ public class JniCodeGenerator {
 
 //        --------jni函数定义及参数赋值-------
 
-        //如果寄存器数量比较小直接使用栈上内存,不自己分配和释放
-        boolean useStack = registerCount <= 8;
+        //寄存器数量 <= 32 时直接使用栈上内存,避免绝大多数业务方法的热路径 calloc/free
+        boolean useStack = registerCount <= 32;
 
         //寄存器初始化
         StringBuilder regsAssign;
@@ -184,33 +184,20 @@ public class JniCodeGenerator {
             writer.append(", ").append(params.toString());
         }
         writer.append(") {\n");
-        writer.write("    bool nmmp_entry_allowed;\n"
-                + "    NMMP_CHECK_PROTECTION_ENTRIES(nmmp_entry_allowed);\n"
-                + "    if (!nmmp_entry_allowed) {\n"
-                + "        if (!(*env)->ExceptionCheck(env)) {\n"
-                + "            jclass error = (*env)->FindClass(env, \"java/lang/InternalError\");\n"
-                + "            if (error) { (*env)->ThrowNew(env, error, \"Protected execution unavailable\"); (*env)->DeleteLocalRef(env, error); }\n"
-                + "        }\n"
-                + (returnType.equals("V") ? "        return;\n" : "        return 0;\n")
-                + "    }\n");
+        final String retStmt = returnType.equals("V") ? "return;" : "return 0;";
         if (sensitive) {
-            writer.write("    if (!nmmp_vm_require_ready()) {\n"
-                    + "        nmmp_vm_fail();\n"
-                    + "        if (!(*env)->ExceptionCheck(env)) {\n"
-                    + "            jclass error = (*env)->FindClass(env, \"java/lang/InternalError\");\n"
-                    + "            if (error) { (*env)->ThrowNew(env, error, \"Protected execution unavailable\"); (*env)->DeleteLocalRef(env, error); }\n"
-                    + "        }\n"
-                    + (returnType.equals("V") ? "        return;\n" : "        return 0;\n")
-                    + "    }\n"
-                    + "    if (!nmmpProtectionVerifySensitiveCall(env)) {\n"
-                    + "        if (!(*env)->ExceptionCheck(env)) {\n"
-                    + "            jclass error = (*env)->FindClass(env, \"java/lang/InternalError\");\n"
-                    + "            if (error) { (*env)->ThrowNew(env, error, \"Sensitive operation unavailable\"); (*env)->DeleteLocalRef(env, error); }\n"
-                    + "        }\n"
-                    + (returnType.equals("V") ? "        return;\n" : "        return 0;\n")
-                    + "    }\n");
+            writer.write("    bool nmmp_entry_allowed;\n"
+                    + "    uint64_t nmmp_now = 0;\n"
+                    + "    NMMP_CHECK_PROTECTION_ENTRIES_NOW(nmmp_entry_allowed, nmmp_now);\n"
+                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env, \"Protected execution unavailable\"); " + retStmt + " }\n"
+                    + "    if (!nmmp_vm_require_ready()) { nmmp_vm_fail(); nmmp_throw_internal(env, \"Protected execution unavailable\"); " + retStmt + " }\n"
+                    + "    if (!nmmpProtectionVerifySensitiveCallAt(env, nmmp_now)) { nmmp_throw_internal(env, \"Sensitive operation unavailable\"); " + retStmt + " }\n");
         } else {
-            writer.write("    if (!nmmp_require_ready(env)) return" + (returnType.equals("V") ? ";\n" : " 0;\n"));
+            writer.write("    bool nmmp_entry_allowed;\n"
+                    + "    uint64_t nmmp_now = 0;\n"
+                    + "    NMMP_CHECK_PROTECTION_ENTRIES_NOW(nmmp_entry_allowed, nmmp_now);\n"
+                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env, \"Protected execution unavailable\"); " + retStmt + " }\n"
+                    + "    if (!nmmp_require_ready_at(env, nmmp_now)) " + retStmt + "\n");
         }
 
         writer.append(regsAssign);
@@ -221,7 +208,7 @@ public class JniCodeGenerator {
 //        -----------结束----------------
 
         final boolean hasReturnValue = !returnType.equals("V");
-        writer.write((hasReturnValue ? "    volatile jvalue value = " : "    ")
+        writer.write((hasReturnValue ? "    jvalue value = " : "    ")
                 + String.format(Locale.ROOT,
                         "vmExecuteToken(env, &nmmpModule, UINT32_C(0x%08x), regs, reg_flags, %d, &dvmResolver);\n",
                         demandToken, registerCount));
@@ -286,12 +273,11 @@ public class JniCodeGenerator {
                         "#endif\n" +
                         "\n" +
                         "\n" +
-                        "#define SET_REGISTER_FLOAT(_idx, _val)      (*((float*) &regs[(_idx)]) = (_val))\n" +
+                        "#define SET_REGISTER_FLOAT(_idx, _val)      do { float _v = (_val); regs[(_idx)] = 0; memcpy(&regs[(_idx)], &_v, sizeof(_v)); } while (0)\n" +
                         "\n" +
+                        "#define SET_REGISTER_WIDE(_idx, _val)       do { s8 _v = (s8) (_val); memcpy(&regs[(_idx)], &_v, sizeof(_v)); } while (0)\n" +
                         "\n" +
-                        "#define SET_REGISTER_WIDE(_idx, _val)       (regs[(_idx)] =(s8) (_val));\n" +
-                        "\n" +
-                        "#define SET_REGISTER_DOUBLE(_idx, _val)     (*((double*) &regs[(_idx)]) = (_val));\n" +
+                        "#define SET_REGISTER_DOUBLE(_idx, _val)     do { double _v = (_val); memcpy(&regs[(_idx)], &_v, sizeof(_v)); } while (0)\n" +
                         "\n" +
                         "\n"
                 , config.getResolverFile().getName()));
@@ -299,13 +285,23 @@ public class JniCodeGenerator {
         codeWriter.write(
                 "extern bool nmmp_vm_require_ready(void);\n"
                         + "extern void nmmp_vm_fail(void);\n"
+                        + "static void nmmp_throw_internal(JNIEnv *env, const char *message) {\n"
+                        + "    if (!(*env)->ExceptionCheck(env)) {\n"
+                        + "        jclass error = (*env)->FindClass(env, \"java/lang/InternalError\");\n"
+                        + "        if (error) { (*env)->ThrowNew(env, error, message); (*env)->DeleteLocalRef(env, error); }\n"
+                        + "    }\n"
+                        + "}\n"
+                        + "static bool nmmp_require_ready_at(JNIEnv *env, uint64_t nowNanos) {\n"
+                        + "    if (nmmp_vm_require_ready() && nmmpProtectionAllowCallAt(env, nowNanos)) return true;\n"
+                        + "    nmmp_vm_fail();\n"
+                        + "    nmmp_throw_internal(env, \"Protected execution unavailable\");\n"
+                        + "    return false;\n"
+                        + "}\n"
                         + "static bool nmmp_require_ready(JNIEnv *env) {\n"
                         + "    if (nmmp_vm_require_ready() && nmmpProtectionAllowCall(env)) return true;\n"
                         + "    nmmp_vm_fail();\n"
-                        + "    if (!(*env)->ExceptionCheck(env)) {\n"
-                        + "        jclass error = (*env)->FindClass(env, \"java/lang/InternalError\");\n"
-                        + "        if (error) { (*env)->ThrowNew(env, error, \"Protected execution unavailable\"); (*env)->DeleteLocalRef(env, error); }\n"
-                        + "    }\n    return false;\n}\n");
+                        + "    nmmp_throw_internal(env, \"Protected execution unavailable\");\n"
+                        + "    return false;\n}\n");
         codeWriter.write("static vmDemandModule nmmpModule;\n\n");
         for (DexBackedClassDef classDef : dexFile.getClasses()) {
             for (DexBackedMethod method : classDef.getMethods()) {
@@ -420,7 +416,7 @@ public class JniCodeGenerator {
                 registerDigest.putU32(nameIdx).putU32(sigIdx).putU32(Integer.toUnsignedLong(entryId));
                 if (method.sensitive) {
                     sensitiveCases.append("            case ").append(methodIdx)
-                            .append(": nmmpArtRegister(env, clazz, methods + i, ")
+                            .append(": status = nmmpArtRegister(env, clazz, methods + i, ")
                             .append(method.isStatic ? "true" : "false").append("); break;\n");
                 }
                 methodIdx++;
@@ -430,12 +426,20 @@ public class JniCodeGenerator {
 
         writer.write("};\n");
         writer.write("//ends native method\n");
-        writer.write("static bool nmmp_register_sensitive(JNIEnv *env, jclass clazz, const JNINativeMethod *methods, u4 offset, u4 count) {\n"
-                + "    for (u4 i = 0; i < count; ++i) {\n"
-                + "        switch (offset + i) {\n" + sensitiveCases
-                + "            default: continue;\n        }\n"
-                + "        if ((*env)->ExceptionCheck(env)) return false;\n"
-                + "    }\n    return true;\n}\n");
+        if (sensitiveCases.length() == 0) {
+            writer.write("static bool nmmp_register_sensitive(JNIEnv *env, jclass clazz, const JNINativeMethod *methods, u4 offset, u4 count) {\n"
+                    + "    (void)env; (void)clazz; (void)methods; (void)offset; (void)count;\n"
+                    + "    return true;\n}\n");
+        } else {
+            writer.write("static bool nmmp_register_sensitive(JNIEnv *env, jclass clazz, const JNINativeMethod *methods, u4 offset, u4 count) {\n"
+                    + "    for (u4 i = 0; i < count; ++i) {\n"
+                    + "        NmmpNativeIntegrityResult status = NMMP_NATIVE_MATCH;\n"
+                    + "        switch (offset + i) {\n" + sensitiveCases
+                    + "            default: continue;\n        }\n"
+                    + "        if ((*env)->ExceptionCheck(env)) return false;\n"
+                    + "        if (status == NMMP_NATIVE_MISMATCH) { nmmpProtectionMarkIntegrityFailure(); return false; }\n"
+                    + "    }\n    return true;\n}\n");
+        }
 
         //根据索引生成注册需要的结构体
         writer.write(

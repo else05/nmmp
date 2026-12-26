@@ -85,8 +85,20 @@ bool vmCodecTransformRange(uint8_t *data, uint32_t size, uint32_t id,
     if ((!data && size) || size > UINT32_MAX - offset) return false;
     uint64_t seed = 0;
     if (!vmCodecGetSeed(&seed)) return false;
-    for (uint32_t i = 0; i < size; ++i) {
-        data[i] ^= vmCodecKeyByte(seed, id, domain, offset + i);
+    const uint64_t base = seed
+            ^ ((uint64_t) id * UINT64_C(0x9e3779b97f4a7c15))
+            ^ ((uint64_t) domain * UINT64_C(0xd6e8feb86659fd93));
+    uint32_t i = 0;
+    while (i < size) {
+        const uint32_t pos = offset + i;
+        uint64_t value = base ^ ((uint64_t) pos >> 3U);
+        value = (value ^ (value >> 30U)) * UINT64_C(0xbf58476d1ce4e5b9);
+        value = (value ^ (value >> 27U)) * UINT64_C(0x94d049bb133111eb);
+        value ^= value >> 31U;
+        for (unsigned lane = pos & 7U; lane < 8U && i < size; ++lane, ++i) {
+            data[i] ^= (uint8_t) ((value >> (lane * 8U)) & UINT64_C(0xff));
+        }
+        wipe(&value, sizeof(value));
     }
     wipe(&seed, sizeof(seed));
     return true;

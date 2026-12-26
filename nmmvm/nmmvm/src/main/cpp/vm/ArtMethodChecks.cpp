@@ -19,6 +19,7 @@
 #endif
 
 namespace {
+#define NMMP_ART_MAX_ENTRIES 64u
 struct Frame {
     JNIEnv *env;
     bool ready;
@@ -30,7 +31,10 @@ struct MethodState { uint32_t flags; uintptr_t native, quick; };
 struct Entry { uintptr_t method, expected; uint32_t flags; jobject holder; };
 static jfieldID artField;
 static pthread_mutex_t registryLock = PTHREAD_MUTEX_INITIALIZER;
-static const Entry *entries[20];
+// All registered method records share a single read-only page-aligned mapping
+// to avoid allocating one VMA per protected sensitive method.
+static Entry *entryTable;
+static size_t entryTableSize;
 static size_t entryCount;
 static uint32_t requested, incomplete, observedMismatch;
 
@@ -123,9 +127,10 @@ NmmpNativeIntegrityResult nmmpArtRegister(JNIEnv *env, jclass clazz,
     if (!holder || env->ExceptionCheck()) return unavailable();
     // Pin the reflected Method (and its declaring class) so ART cannot unload
     // metadata while a snapshot is read. No JNI calls while holding the lock.
+    bool stored = false;
     pthread_mutex_lock(&registryLock);
     for (size_t i = 0; i < entryCount; ++i) {
-        const Entry &entry = *entries[i];
+        const Entry &entry = entryTable[i];
         if (entry.method == address) {
             const bool same = entry.expected == target && entry.flags == flags;
             pthread_mutex_unlock(&registryLock);
@@ -133,71 +138,211 @@ NmmpNativeIntegrityResult nmmpArtRegister(JNIEnv *env, jclass clazz,
             return same ? NMMP_NATIVE_MATCH : mismatch();
         }
     }
-    void *memory = entryCount < 20 ? mmap(nullptr, sizeof(Entry), PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
-    if (memory != MAP_FAILED) {
-        const Entry entry = {address, target, flags, holder};
-        std::memcpy(memory, &entry, sizeof(entry));
-        if (mprotect(memory, sizeof(Entry), PROT_READ)) {
-            munmap(memory, sizeof(Entry));
-            memory = MAP_FAILED;
+    if (entryCount < NMMP_ART_MAX_ENTRIES) {
+        if (!entryTable) {
+            long page = sysconf(_SC_PAGESIZE);
+            const size_t pageSize = (page > 0 && (page & (page - 1)) == 0)
+                    ? static_cast<size_t>(page) : 4096u;
+            const size_t rawSize = NMMP_ART_MAX_ENTRIES * sizeof(Entry);
+            const size_t allocSize = (rawSize + pageSize - 1) & ~(pageSize - 1);
+            void *memory = mmap(nullptr, allocSize, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (memory != MAP_FAILED) {
+                const Entry entry = {address, target, flags, holder};
+                static_cast<Entry *>(memory)[0] = entry;
+                if (mprotect(memory, allocSize, PROT_READ) == 0) {
+                    entryTable = static_cast<Entry *>(memory);
+                    entryTableSize = allocSize;
+                    entryCount = 1;
+                    stored = true;
+                    NMMP_ART_LOG("registration result=match count=%zu", entryCount);
+                } else {
+                    munmap(memory, allocSize);
+                }
+            }
         } else {
-            entries[entryCount++] = static_cast<const Entry *>(memory);
-            NMMP_ART_LOG("registration result=match count=%zu", entryCount);
+            if (mprotect(entryTable, entryTableSize, PROT_READ | PROT_WRITE) == 0) {
+                const Entry entry = {address, target, flags, holder};
+                entryTable[entryCount] = entry;
+                if (mprotect(entryTable, entryTableSize, PROT_READ) == 0) {
+                    ++entryCount;
+                    stored = true;
+                    NMMP_ART_LOG("registration result=match count=%zu", entryCount);
+                } else {
+                    std::memset(&entryTable[entryCount], 0, sizeof(Entry));
+                }
+            }
         }
     }
     pthread_mutex_unlock(&registryLock);
-    if (memory == MAP_FAILED) { env->DeleteGlobalRef(holder); return unavailable(); }
+    if (!stored) { env->DeleteGlobalRef(holder); return unavailable(); }
     return NMMP_NATIVE_MATCH;
 }
 
-NmmpNativeIntegrityResult nmmpVerifyArtMethods(NmmpCheckStatus *entryOwners) {
+NmmpNativeIntegrityResult nmmpVerifyArtMethodsWithSnapshots(NmmpCheckStatus *entryOwners,
+        const NmmpMapsSnapshot *callerMaps, const NmmpLoadedModules *callerModules) {
     if (!entryOwners) return NMMP_NATIVE_UNAVAILABLE;
     *entryOwners = NMMP_CHECK_NOT_APPLICABLE;
     if (!__atomic_load_n(&requested, __ATOMIC_ACQUIRE)) return NMMP_NATIVE_NOT_APPLICABLE;
     *entryOwners = NMMP_CHECK_UNKNOWN;
     if (__atomic_load_n(&observedMismatch, __ATOMIC_ACQUIRE)) return NMMP_NATIVE_MISMATCH;
     if (!__atomic_load_n(&artField, __ATOMIC_ACQUIRE)) return NMMP_NATIVE_UNAVAILABLE;
-    const Entry *snapshot[20]; size_t count;
+    Entry snapshot[NMMP_ART_MAX_ENTRIES];
+    size_t count;
     pthread_mutex_lock(&registryLock);
     count = entryCount;
-    std::memcpy(snapshot, entries, count * sizeof(snapshot[0]));
+    if (count && entryTable) {
+        std::memcpy(snapshot, entryTable, count * sizeof(Entry));
+    } else {
+        count = 0;
+    }
     pthread_mutex_unlock(&registryLock);
     if (!count) return NMMP_NATIVE_UNAVAILABLE;
-    uintptr_t quick[20] = {};
+    uintptr_t quick[NMMP_ART_MAX_ENTRIES] = {};
+    bool quickValid[NMMP_ART_MAX_ENTRIES] = {};
     NmmpNativeIntegrityResult result = __atomic_load_n(&incomplete, __ATOMIC_ACQUIRE)
             ? NMMP_NATIVE_UNAVAILABLE : NMMP_NATIVE_MATCH;
     for (size_t i = 0; i < count; ++i) {
         MethodState state;
-        if (!stableState(snapshot[i]->method, state)) {
+        if (!stableState(snapshot[i].method, state)) {
             NMMP_ART_LOG("method_index=%zu status=UNAVAILABLE", i);
-            result = NMMP_NATIVE_UNAVAILABLE; continue;
+            result = NMMP_NATIVE_UNAVAILABLE;
+            continue;
         }
         NMMP_ART_LOG("method_index=%zu flags_status=%s jni_status=%s", i,
-                     (state.flags & 0x108u) == snapshot[i]->flags ? "PASS" : "MISMATCH",
-                     state.native == snapshot[i]->expected ? "PASS" : "MISMATCH");
-        if ((state.flags & 0x108u) != snapshot[i]->flags || state.native != snapshot[i]->expected)
+                     (state.flags & 0x108u) == snapshot[i].flags ? "PASS" : "MISMATCH",
+                     state.native == snapshot[i].expected ? "PASS" : "MISMATCH");
+        if ((state.flags & 0x108u) != snapshot[i].flags || state.native != snapshot[i].expected)
             return NMMP_NATIVE_MISMATCH;
         quick[i] = state.quick;
+        quickValid[i] = true;
     }
-    auto *maps = static_cast<NmmpMapsSnapshot *>(std::malloc(sizeof(NmmpMapsSnapshot)));
-    auto *modules = static_cast<NmmpLoadedModules *>(std::malloc(sizeof(NmmpLoadedModules)));
+    NmmpMapsSnapshot *ownedMaps = nullptr;
+    NmmpLoadedModules ownedModules = {};
+    const NmmpMapsSnapshot *maps = (callerMaps && callerMaps->status == NMMP_MAPS_COMPLETE)
+            ? callerMaps : nullptr;
+    const NmmpLoadedModules *modules = (callerModules && callerModules->complete)
+            ? callerModules : nullptr;
+    if (!maps) {
+        ownedMaps = static_cast<NmmpMapsSnapshot *>(std::malloc(sizeof(NmmpMapsSnapshot)));
+        if (ownedMaps) {
+            nmmpReadProcessMaps(ownedMaps);
+            if (ownedMaps->status == NMMP_MAPS_COMPLETE) maps = ownedMaps;
+        }
+    }
+    if (!modules && maps) {
+        nmmpReadLoadedModules(&ownedModules, 0);
+        if (ownedModules.complete) modules = &ownedModules;
+    }
     if (maps && modules) {
-        nmmpReadProcessMaps(maps);
-        nmmpReadLoadedModules(modules, 0);
-        if (maps->status == NMMP_MAPS_COMPLETE && modules->complete) {
-            *entryOwners = NMMP_CHECK_PASS;
-            for (size_t i = 0; i < count; ++i) {
-                const auto owner = nmmpInspectAddress(maps, modules, nullptr, 0, quick[i]);
-                NMMP_ART_LOG("method_index=%zu quick_owner=%d permissions=0x%x", i, (int)owner.owner, owner.permissions);
-                if (!(owner.permissions & NMMP_MAP_EXEC) || owner.owner == NMMP_OWNER_UNKNOWN) {
-                    if (*entryOwners != NMMP_CHECK_SIGNAL) *entryOwners = NMMP_CHECK_UNKNOWN;
-                } else if (owner.owner != NMMP_OWNER_ART && owner.owner != NMMP_OWNER_OAT
-                        && owner.owner != NMMP_OWNER_JIT) *entryOwners = NMMP_CHECK_SIGNAL;
+        *entryOwners = NMMP_CHECK_PASS;
+        for (size_t i = 0; i < count; ++i) {
+            if (!quickValid[i]) {
+                if (*entryOwners != NMMP_CHECK_SIGNAL) *entryOwners = NMMP_CHECK_UNKNOWN;
+                continue;
+            }
+            const auto owner = nmmpInspectAddress(maps, modules, nullptr, 0, quick[i]);
+            NMMP_ART_LOG("method_index=%zu quick_owner=%d permissions=0x%x", i, (int)owner.owner, owner.permissions);
+            if (!(owner.permissions & NMMP_MAP_EXEC) || owner.owner == NMMP_OWNER_UNKNOWN) {
+                if (*entryOwners != NMMP_CHECK_SIGNAL) *entryOwners = NMMP_CHECK_UNKNOWN;
+            } else if (owner.owner != NMMP_OWNER_ART && owner.owner != NMMP_OWNER_OAT
+                    && owner.owner != NMMP_OWNER_JIT) {
+                *entryOwners = NMMP_CHECK_SIGNAL;
             }
         }
     }
-    std::free(maps); std::free(modules);
+    std::free(ownedMaps);
+    nmmpFreeLoadedModules(&ownedModules);
     NMMP_ART_LOG("verification result=%d owners=%d count=%zu", result, *entryOwners, count);
     return result;
+}
+
+NmmpNativeIntegrityResult nmmpVerifyArtMethods(NmmpCheckStatus *entryOwners) {
+    return nmmpVerifyArtMethodsWithSnapshots(entryOwners, nullptr, nullptr);
+}
+
+NmmpCheckStatus nmmpVerifyJniFunctionPointers(const uintptr_t *ptrs, size_t count,
+        const NmmpMapsSnapshot *maps, const NmmpLoadedModules *modules) {
+    if (!ptrs || !count) return NMMP_CHECK_NOT_APPLICABLE;
+    if (!maps || maps->status != NMMP_MAPS_COMPLETE
+            || !modules || !modules->complete || modules->count > NMMP_MAX_LOADED_MODULES
+            || (modules->count && !modules->modules)) {
+        return NMMP_CHECK_UNKNOWN;
+    }
+    const NmmpLoadedModule *artModule = nullptr;
+    for (size_t i = 0; i < modules->count; ++i) {
+        const auto &m = modules->modules[i];
+        if (m.count > 16) return NMMP_CHECK_UNKNOWN;
+        const bool sys = !std::strncmp(m.name, "/system/", 8)
+                || !std::strncmp(m.name, "/vendor/", 8)
+                || !std::strncmp(m.name, "/apex/", 6);
+        if (!sys) continue;
+        const char *base = std::strrchr(m.name, '/');
+        base = base ? base + 1 : m.name;
+        if (!std::strcmp(base, "libart.so")) {
+            if (artModule) return NMMP_CHECK_UNKNOWN;
+            artModule = &m;
+        }
+    }
+    if (!artModule) return NMMP_CHECK_UNKNOWN;
+    const size_t artNameLen = std::strlen(artModule->name);
+    for (size_t i = 0; i < count; ++i) {
+        const uintptr_t ptr = ptrs[i];
+        if (!ptr) return NMMP_CHECK_SIGNAL;
+        bool inArtLoad = false;
+        for (size_t s = 0; s < artModule->count; ++s) {
+            if (ptr >= artModule->loads[s].start && ptr < artModule->loads[s].end) {
+                inArtLoad = true;
+                break;
+            }
+        }
+        if (!inArtLoad) return NMMP_CHECK_SIGNAL;
+        const NmmpMapEntry *mapping = nmmpFindMapping(maps, ptr);
+        if (!mapping || !(mapping->permissions & NMMP_MAP_EXEC)) return NMMP_CHECK_SIGNAL;
+        const char *mapName = nmmpMappingName(maps, mapping);
+        if (!mapName || std::strlen(mapName) != artNameLen
+                || std::memcmp(mapName, artModule->name, artNameLen) != 0) {
+            return NMMP_CHECK_SIGNAL;
+        }
+    }
+    return NMMP_CHECK_PASS;
+}
+
+NmmpCheckStatus nmmpCheckJniTableIntegrity(JNIEnv *env,
+        const NmmpMapsSnapshot *maps, const NmmpLoadedModules *modules) {
+#if !defined(__ANDROID__) || !defined(__aarch64__)
+    (void)env;
+    (void)maps;
+    (void)modules;
+    return NMMP_CHECK_NOT_APPLICABLE;
+#else
+    if (!env || !env->functions) return NMMP_CHECK_NOT_APPLICABLE;
+    const JNINativeInterface *fn = env->functions;
+    const uintptr_t ptrs[] = {
+        reinterpret_cast<uintptr_t>(fn->FindClass),
+        reinterpret_cast<uintptr_t>(fn->RegisterNatives),
+        reinterpret_cast<uintptr_t>(fn->GetMethodID),
+        reinterpret_cast<uintptr_t>(fn->GetStaticMethodID),
+        reinterpret_cast<uintptr_t>(fn->GetFieldID),
+        reinterpret_cast<uintptr_t>(fn->GetStaticFieldID),
+        reinterpret_cast<uintptr_t>(fn->AllocObject),
+        reinterpret_cast<uintptr_t>(fn->NewObjectA),
+        reinterpret_cast<uintptr_t>(fn->NewStringUTF),
+        reinterpret_cast<uintptr_t>(fn->GetStringUTFChars),
+        reinterpret_cast<uintptr_t>(fn->CallObjectMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallIntMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallLongMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallVoidMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallNonvirtualObjectMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallNonvirtualVoidMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallStaticObjectMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallStaticIntMethodA),
+        reinterpret_cast<uintptr_t>(fn->CallStaticVoidMethodA),
+        reinterpret_cast<uintptr_t>(fn->GetObjectField),
+        reinterpret_cast<uintptr_t>(fn->SetObjectField),
+        reinterpret_cast<uintptr_t>(fn->Throw),
+        reinterpret_cast<uintptr_t>(fn->ExceptionCheck)
+    };
+    return nmmpVerifyJniFunctionPointers(ptrs, sizeof(ptrs) / sizeof(ptrs[0]), maps, modules);
+#endif
 }

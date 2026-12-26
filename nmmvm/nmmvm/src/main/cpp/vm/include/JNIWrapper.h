@@ -25,6 +25,7 @@ typedef struct {
     jobject     (*NewLocalRef)(JNIEnv*, jobject);
 
     jobject     (*AllocObject)(JNIEnv*, jclass);
+    jobject     (*NewObjectA)(JNIEnv*, jclass, jmethodID, const jvalue*);
 
     jboolean    (*IsInstanceOf)(JNIEnv*, jobject, jclass);
 

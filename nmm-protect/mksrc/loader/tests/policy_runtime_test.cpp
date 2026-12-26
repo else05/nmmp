@@ -10,16 +10,13 @@
 #include <atomic>
 #include <pthread.h>
 
-static bool realWorker;
 static bool createFails;
 static unsigned workerCreations;
 static int createWorker(pthread_t *thread, const pthread_attr_t *attributes,
                         void *(*entry)(void *), void *argument) {
     ++workerCreations;
     if (createFails) return EAGAIN;
-    if (realWorker) return pthread_create(thread, attributes, entry, argument);
-    entry(argument);
-    return 0;
+    return pthread_create(thread, attributes, entry, argument);
 }
 
 static uint64_t testNow = UINT64_C(1000000000);
@@ -69,6 +66,9 @@ static NmmpNativeIntegrityResult nativeResult = NMMP_NATIVE_MATCH;
 static unsigned nativeChecks;
 static uint32_t nativeShards[NMMP_EXECUTABLE_SHARD_COUNT];
 static unsigned nativeShardChecks;
+static bool markerPresent;
+bool nmmpProtectionMarkerPresent() { return markerPresent; }
+bool nmmpProtectionMarkerPersist() { markerPresent = true; return true; }
 NmmpNativeIntegrityResult nmmpVerifyPrivateImage() { ++nativeChecks; return nativeResult; }
 NmmpNativeIntegrityResult nmmpVerifyPrivateImageShard(uint32_t shard) {
     ++nativeChecks;
@@ -76,21 +76,57 @@ NmmpNativeIntegrityResult nmmpVerifyPrivateImageShard(uint32_t shard) {
     ++nativeShardChecks;
     return nativeResult;
 }
+bool nmmpConsumeOuterStartupVerified() { return false; }
 NmmpNativeIntegrityResult nmmpVerifyOuterImage() { return NMMP_NATIVE_NOT_APPLICABLE; }
 NmmpNativeIntegrityResult nmmpVerifyOuterImageShard(uint32_t) { return NMMP_NATIVE_NOT_APPLICABLE; }
 static NmmpNativeIntegrityResult artResult = NMMP_NATIVE_NOT_APPLICABLE;
 static ArtIntegrityResult artRuntimeResult = ArtIntegrityResult::NORMAL;
+static NmmpCheckStatus jniTableResult = NMMP_CHECK_NOT_APPLICABLE;
 ArtRuntimeReport nmmpCheckArtRuntimeIntegrity() { return {artRuntimeResult, 3, 0, 0}; }
+ArtRuntimeReport nmmpCheckArtRuntimeIntegrityWithMaps(const NmmpMapsSnapshot *) {
+    return nmmpCheckArtRuntimeIntegrity();
+}
+NmmpCheckStatus nmmpCheckJniTableIntegrity(JNIEnv *, const NmmpMapsSnapshot *, const NmmpLoadedModules *) {
+    return jniTableResult;
+}
+extern "C" void vmExecuteToken(void) {}
+extern "C" void vmInterpretReader(void) {}
+extern "C" bool vmCodecGetSeed(uint64_t *) {
+    return false;
+}
 NmmpNativeIntegrityResult nmmpVerifyArtMethods(NmmpCheckStatus *owners) {
     *owners = artResult == NMMP_NATIVE_NOT_APPLICABLE ? NMMP_CHECK_NOT_APPLICABLE : NMMP_CHECK_UNKNOWN;
     return artResult;
 }
+NmmpNativeIntegrityResult nmmpVerifyArtMethodsWithSnapshots(NmmpCheckStatus *owners,
+        const NmmpMapsSnapshot *, const NmmpLoadedModules *) {
+    return nmmpVerifyArtMethods(owners);
+}
+void nmmpReadLoadedModules(NmmpLoadedModules *modules, uintptr_t outerAnchor) {
+    if (!modules) return;
+    modules->complete = true;
+    modules->count = 0;
+    modules->capacity = 0;
+    modules->outerAnchor = outerAnchor;
+    modules->modules = nullptr;
+}
+void nmmpFreeLoadedModules(NmmpLoadedModules *modules) {
+    if (!modules) return;
+    modules->complete = false;
+    modules->count = 0;
+    modules->capacity = 0;
+    modules->modules = nullptr;
+}
 static unsigned environmentChecks;
+static unsigned stackChecks;
 static NmmpCheckStatus stackResult = NMMP_CHECK_NOT_APPLICABLE;
 NmmpCheckStatus nmmpCheckFrameworkClasses(JNIEnv *, jobject) { return NMMP_CHECK_NOT_APPLICABLE; }
 NmmpCheckStatus nmmpCheckPackageCreator(JNIEnv *) { return NMMP_CHECK_NOT_APPLICABLE; }
-NmmpCheckStatus nmmpCheckFrameworkStack(JNIEnv *) { return stackResult; }
+NmmpCheckStatus nmmpCheckFrameworkStack(JNIEnv *) { ++stackChecks; return stackResult; }
 NmmpCheckStatus nmmpCheckModuleOrigins(const NmmpMapsSnapshot *) { return NMMP_CHECK_NOT_APPLICABLE; }
+NmmpCheckStatus nmmpCheckModuleOriginsWithModules(const NmmpMapsSnapshot *maps, const NmmpLoadedModules *) {
+    return nmmpCheckModuleOrigins(maps);
+}
 NmmpCheckStatus nmmpCheckThreadNames() { ++environmentChecks; return NMMP_CHECK_SIGNAL; }
 NmmpCheckStatus nmmpProbeLoopbackPort(uint16_t port) {
     ++environmentChecks;
@@ -100,6 +136,14 @@ NmmpCheckStatus nmmpProbeLoopbackPort(uint16_t port) {
 extern "C" uint32_t nmmpProtectionPolicyFlags(void) { return policyFlags; }
 extern "C" uint32_t nmmpProtectionRecheckMillis(void) { return 5000; }
 static void check(bool value) { if (!value) std::abort(); }
+static void waitSamplingDone() {
+    while (__atomic_load_n(&gSampling, __ATOMIC_ACQUIRE)) std::this_thread::yield();
+}
+static bool allowCallWait(JNIEnv *env) {
+    nmmpProtectionAllowCall(env);
+    waitSamplingDone();
+    return nmmpProtectionAllowCall(env);
+}
 static bool pendingException, failMethod, failCall;
 static unsigned methodCalls, booleanCalls, deletedRefs, appReads;
 static jboolean JNICALL exceptionCheck(JNIEnv *) { return pendingException; }
@@ -149,7 +193,7 @@ int main(int argc, char **argv) {
         check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
         testNow += UINT64_C(20000000000);
         pauseRead = true;
-        std::thread sampler([] { nmmpProtectionAllowCall(nullptr); });
+        check(nmmpProtectionAllowCall(nullptr));
         {
             std::unique_lock<std::mutex> lock(mutex);
             changed.wait(lock, [] { return reading; });
@@ -160,7 +204,7 @@ int main(int argc, char **argv) {
             resumeRead = true;
         }
         changed.notify_all();
-        sampler.join();
+        waitSamplingDone();
         check(nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE);
         check(nmmpProtectionLastReasons() == NMMP_REASON_INTEGRITY);
         check(!nmmpProtectionAllowCall(nullptr));
@@ -193,16 +237,18 @@ int main(int argc, char **argv) {
         check(nativeChecks == 1 && nativeShardChecks == 0);
         for (uint32_t shard = 0; shard < NMMP_EXECUTABLE_SHARD_COUNT; ++shard) {
             testNow += UINT64_C(5000000000);
-            check(nmmpProtectionAllowCall(nullptr));
+            check(allowCallWait(nullptr));
             check(nativeShardChecks == shard + 1 && nativeShards[shard] == shard);
         }
+        // Persistent worker is spawned once and reused across all 16 rounds.
+        check(workerCreations == 1);
     } else if (!std::strcmp(argv[1], "interval")) {
         check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
         unsigned previous = opens;
         testNow += UINT64_C(4999999999);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous);
         ++testNow;
-        check(nmmpProtectionAllowCall(nullptr) && opens == previous + 1);
+        check(allowCallWait(nullptr) && opens == previous + 1);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous + 1);
     } else if (!std::strcmp(argv[1], "clock-startup")
             || !std::strcmp(argv[1], "clock-periodic")
@@ -217,7 +263,13 @@ int main(int argc, char **argv) {
             const unsigned offset = !std::strcmp(argv[1], "clock-periodic") ? 1
                     : !std::strcmp(argv[1], "clock-acquired") ? 2 : 4;
             failClockAt = clockCalls + offset;
-            check(!nmmpProtectionAllowCall(nullptr));
+            if (offset == 4) {
+                nmmpProtectionAllowCall(nullptr);
+                waitSamplingDone();
+                check(!nmmpProtectionAllowCall(nullptr));
+            } else {
+                check(!nmmpProtectionAllowCall(nullptr));
+            }
             check(opens == previous + (offset == 4 ? 1 : 0));
         }
         check(nmmpProtectionLastState() == NMMP_PROTECTION_UNKNOWN);
@@ -227,7 +279,7 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < 100; ++i) check(!nmmpProtectionAllowCall(nullptr));
         check(opens == beforeRecovery);
         clockFails = false;
-        check(nmmpProtectionAllowCall(nullptr));
+        check(allowCallWait(nullptr));
         check(opens == beforeRecovery + 1);
         check(nmmpProtectionLastState() == NMMP_PROTECTION_CLEAN);
         check(!(nmmpProtectionLastReasons() & NMMP_REASON_CLOCK_UNAVAILABLE));
@@ -242,7 +294,7 @@ int main(int argc, char **argv) {
         const unsigned previous = opens;
         testNow += UINT64_C(20000000000);
         pauseRead = true;
-        std::thread sampler([] { nmmpProtectionAllowCall(nullptr); });
+        check(nmmpProtectionAllowCall(nullptr));
         {
             std::unique_lock<std::mutex> lock(mutex);
             changed.wait(lock, [] { return reading; });
@@ -257,12 +309,12 @@ int main(int argc, char **argv) {
             resumeRead = true;
         }
         changed.notify_all();
-        sampler.join();
+        waitSamplingDone();
         pauseRead = false;
         testNow += UINT64_C(4999999999);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous + 1);
         ++testNow;
-        check(nmmpProtectionAllowCall(nullptr) && opens == previous + 2);
+        check(allowCallWait(nullptr) && opens == previous + 2);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous + 2);
     } else if (!std::strcmp(argv[1], "stages")) {
         check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
@@ -272,20 +324,20 @@ int main(int argc, char **argv) {
         check(intervalNanos(start + UINT64_C(299999999999)) == UINT64_C(10000000000));
         check(intervalNanos(start + UINT64_C(300000000000)) == UINT64_C(30000000000));
         testNow = start + UINT64_C(175000000000);
-        check(nmmpProtectionAllowCall(nullptr));
+        check(allowCallWait(nullptr));
         unsigned previous = opens;
         testNow = start + UINT64_C(180000000000);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous);
         testNow = start + UINT64_C(185000000000);
-        check(nmmpProtectionAllowCall(nullptr) && opens == ++previous);
+        check(allowCallWait(nullptr) && opens == ++previous);
         testNow = start + UINT64_C(295000000000);
-        check(nmmpProtectionAllowCall(nullptr) && opens == ++previous);
+        check(allowCallWait(nullptr) && opens == ++previous);
         testNow = start + UINT64_C(300000000000);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous);
         testNow = start + UINT64_C(324999999999);
         check(nmmpProtectionAllowCall(nullptr) && opens == previous);
         ++testNow;
-        check(nmmpProtectionAllowCall(nullptr) && opens == previous + 1);
+        check(allowCallWait(nullptr) && opens == previous + 1);
     } else if (!std::strcmp(argv[1], "art-runtime-policy")) {
         policyFlags |= NMMP_POLICY_ENFORCE;
         artRuntimeResult = ArtIntegrityResult::MODIFIED;
@@ -296,7 +348,7 @@ int main(int argc, char **argv) {
         artRuntimeResult = ArtIntegrityResult::UNSUPPORTED;
         policyFlags |= NMMP_POLICY_ENFORCE;
         testNow += UINT64_C(5000000000);
-        check(nmmpProtectionAllowCall(nullptr));
+        check(allowCallWait(nullptr));
         check(nmmpProtectionLastReasons() & NMMP_REASON_ART_RUNTIME_UNAVAILABLE);
     } else if (!std::strcmp(argv[1], "worker-create-failure")) {
         check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
@@ -309,14 +361,16 @@ int main(int argc, char **argv) {
         check(workerCreations == 1 && opens == previous);
         createFails = false;
         testNow += UINT64_C(5000000000);
-        check(nmmpProtectionAllowCall(nullptr));
+        check(allowCallWait(nullptr));
         check(workerCreations == 2 && opens == previous + 1);
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(nullptr));
+        check(workerCreations == 2 && opens == previous + 2);
     } else if (!std::strcmp(argv[1], "async-single-worker")) {
         check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
         const unsigned previous = opens;
         testNow += UINT64_C(5000000000);
         pauseRead = true;
-        realWorker = true;
         // This returns before the worker is permitted to finish its first read.
         check(nmmpProtectionAllowCall(nullptr));
         {
@@ -335,7 +389,7 @@ int main(int argc, char **argv) {
             resumeRead = true;
         }
         changed.notify_all();
-        while (__atomic_load_n(&gSampling, __ATOMIC_ACQUIRE)) std::this_thread::yield();
+        waitSamplingDone();
         check(opens == previous + 1 && nativeChecks == 2);
         check(!nmmpProtectionAllowCall(nullptr));
         check(!nmmpProtectionVerifySensitiveCall(nullptr));
@@ -350,6 +404,18 @@ int main(int argc, char **argv) {
         }
         check(contents.size() > 65536);
         check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() == NMMP_REASON_INJECTION);
+    } else if (!std::strcmp(argv[1], "maps-false-positive")) {
+        // Non-executable mappings and words like "exposed" must not false-positive.
+        contents = "1000-2000 r--p 00000000 00:00 0 /data/app/pkg/assets/frida_readme.txt\n"
+                   "2000-3000 r-xp 00000000 00:00 0 /data/app/pkg/lib/arm64/libexposed_helper.so\n";
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastState() == NMMP_PROTECTION_CLEAN);
+        check(nmmpProtectionLastReasons() == 0);
+        // Real executable edxposed library must still be flagged.
+        contents = "2000-3000 r-xp 00000000 00:00 0 /data/app/pkg/lib/arm64/libedxposed.so\n";
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(nullptr));
         check(nmmpProtectionLastReasons() == NMMP_REASON_INJECTION);
     } else if (!std::strcmp(argv[1], "maps-invalid")) {
         contents = "not a maps record\n";
@@ -377,7 +443,7 @@ int main(int argc, char **argv) {
         check(nmmpProtectionPolicyInitialize(&environment, reinterpret_cast<jobject>(1)));
         check(nmmpProtectionLastReasons() == NMMP_REASON_DEBUG && appReads == 1);
         testNow += UINT64_C(20000000000);
-        check(nmmpProtectionAllowCall(&environment));
+        check(allowCallWait(&environment));
         check(nmmpProtectionLastReasons() == NMMP_REASON_DEBUG && appReads == 1);
     } else if (!std::strcmp(argv[1], "environment-startup")) {
         policyFlags = NMMP_POLICY_CHECK_ENVIRONMENT | NMMP_POLICY_ENFORCE;
@@ -385,7 +451,7 @@ int main(int argc, char **argv) {
         check(nmmpProtectionLastReasons() == NMMP_REASON_ENVIRONMENT && environmentChecks == 3);
         check(nativeChecks == 1);
         testNow += UINT64_C(20000000000);
-        check(!nmmpProtectionAllowCall(nullptr));
+        check(!allowCallWait(nullptr));
         check(environmentChecks == 6 && nativeChecks == 2);
     } else if (!std::strcmp(argv[1], "art-diagnostic")) {
         artResult = NMMP_NATIVE_MISMATCH;
@@ -396,7 +462,7 @@ int main(int argc, char **argv) {
         check(!nmmpProtectionVerifySensitiveCall(nullptr));
         artResult = NMMP_NATIVE_UNAVAILABLE;
         testNow += UINT64_C(20000000000);
-        check(nmmpProtectionAllowCall(nullptr));
+        check(allowCallWait(nullptr));
         check(nmmpProtectionLastReasons() & NMMP_REASON_ART_UNAVAILABLE);
     } else if (!std::strcmp(argv[1], "caller-stack")) {
         policyFlags |= NMMP_POLICY_ENFORCE;
@@ -404,7 +470,6 @@ int main(int argc, char **argv) {
         stackResult = NMMP_CHECK_SIGNAL;
         testNow += UINT64_C(5000000000);
         pauseRead = true;
-        realWorker = true;
         check(!nmmpProtectionVerifySensitiveCall(nullptr));
         {
             std::unique_lock<std::mutex> lock(mutex);
@@ -416,9 +481,26 @@ int main(int argc, char **argv) {
             resumeRead = true;
         }
         changed.notify_all();
-        while (__atomic_load_n(&gSampling, __ATOMIC_ACQUIRE)) std::this_thread::yield();
+        waitSamplingDone();
         check(nmmpProtectionLastState() == NMMP_PROTECTION_SUSPICIOUS);
         check(nmmpProtectionLastReasons() & NMMP_REASON_CALLER_STACK);
+    } else if (!std::strcmp(argv[1], "stack-not-starved")) {
+        policyFlags |= NMMP_POLICY_ENFORCE;
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        // Non-sensitive call consumes the periodic round first.
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(nullptr));
+        check(stackChecks == 0);
+        // Immediate sensitive call within the same interval must still check stack.
+        stackResult = NMMP_CHECK_SIGNAL;
+        check(!nmmpProtectionVerifySensitiveCall(nullptr));
+        check(stackChecks == 1);
+    } else if (!std::strcmp(argv[1], "observe-marker-allowed")) {
+        markerPresent = true;
+        // Observe mode must not be blocked by a previously persisted debug marker.
+        policyFlags = NMMP_POLICY_CHECK_MAPS;
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionAllowCall(nullptr));
     } else if (!std::strcmp(argv[1], "art-debug-preserved")) {
         policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
         artResult = NMMP_NATIVE_UNAVAILABLE;
@@ -433,17 +515,45 @@ int main(int argc, char **argv) {
         nativeResult = NMMP_NATIVE_MISMATCH;
         contents = "1000-2000 r-xp 0 00:00 0 /fixture/frida.so\n";
         testNow += UINT64_C(20000000000);
-        check(!nmmpProtectionAllowCall(nullptr));
+        check(!allowCallWait(nullptr));
         check(nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE && nativeChecks == 2);
         nativeResult = NMMP_NATIVE_MATCH;
         check(!nmmpProtectionAllowCall(nullptr) && nativeChecks == 2);
     } else if (!std::strcmp(argv[1], "native-unavailable")) {
         nativeResult = NMMP_NATIVE_UNAVAILABLE;
-        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        // In observe mode, transient UNAVAILABLE records UNKNOWN but still allows execution.
+        policyFlags = NMMP_POLICY_CHECK_MAPS;
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
         check(nmmpProtectionLastState() == NMMP_PROTECTION_UNKNOWN);
         check(nmmpProtectionLastReasons() & NMMP_REASON_NATIVE_UNAVAILABLE);
+        check(nmmpProtectionAllowCall(nullptr));
+        // In enforce mode, UNAVAILABLE fails closed.
+        policyFlags = NMMP_POLICY_CHECK_MAPS | NMMP_POLICY_ENFORCE;
         check(!nmmpProtectionAllowCall(nullptr));
+    } else if (!std::strcmp(argv[1], "blacklist-injection")) {
+        policyFlags = NMMP_POLICY_CHECK_MAPS | NMMP_POLICY_ENFORCE;
+        contents = "2000-3000 r-xp 00000000 00:00 0 /data/app/pkg/lib/arm64/libfrida-agent.so\n";
+        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_INJECTION);
+        check(markerPresent);
+    } else if (!std::strcmp(argv[1], "blacklist-integrity")) {
+        policyFlags = NMMP_POLICY_CHECK_MAPS | NMMP_POLICY_ENFORCE;
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(!markerPresent);
+        nativeResult = NMMP_NATIVE_MISMATCH;
+        testNow += UINT64_C(5000000000);
+        check(!allowCallWait(nullptr));
+        check(nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE);
+        check(markerPresent);
+    } else if (!std::strcmp(argv[1], "blacklist-jni-table")) {
+        policyFlags = NMMP_POLICY_CHECK_MAPS | NMMP_POLICY_ENFORCE;
+        jniTableResult = NMMP_CHECK_SIGNAL;
+        check(!nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_ART_ENTRY);
+        check(markerPresent);
     } else {
         return 2;
     }
+    nmmpProtectionPolicyShutdown();
+    return 0;
 }

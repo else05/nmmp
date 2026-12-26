@@ -11,12 +11,32 @@ struct Frame {
             && value->PushLocalFrame(24) == 0) {}
     ~Frame() { if (ready) env->PopLocalFrame(nullptr); }
 };
+void decodeXor(const volatile uint8_t *encoded, size_t size, char *out) {
+    for (size_t i = 0; i < size; ++i) out[i] = static_cast<char>(encoded[i] ^ 0x5a);
+    out[size] = '\0';
+}
+bool startsWithXor(const char *name, const volatile uint8_t *encoded, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        if (!name[i] || (static_cast<uint8_t>(name[i]) ^ 0x5a) != encoded[i]) return false;
+    }
+    return true;
+}
 bool frameworkName(const char *name) {
-    static const char *const prefixes[] = {
-            "de.robv.android.xposed.", "org.lsposed.", "org.meowcat.edxposed."};
-    for (const char *prefix : prefixes)
-        if (!std::strncmp(name, prefix, std::strlen(prefix))) return true;
-    return false;
+    // XOR 0x5a: "de.robv.android.xposed.", "org.lsposed.", "org.meowcat.edxposed."
+    static const volatile uint8_t kXpPrefix[] = {
+            0x3e,0x3f,0x74,0x28,0x35,0x38,0x2c,0x74,0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x74,
+            0x22,0x2a,0x35,0x29,0x3f,0x3e,0x74
+    };
+    static const volatile uint8_t kLspPrefix[] = {
+            0x35,0x28,0x3d,0x74,0x36,0x29,0x2a,0x35,0x29,0x3f,0x3e,0x74
+    };
+    static const volatile uint8_t kEdPrefix[] = {
+            0x35,0x28,0x3d,0x74,0x37,0x3f,0x35,0x2d,0x39,0x3b,0x2e,0x74,0x3f,0x3e,0x22,0x2a,
+            0x35,0x29,0x3f,0x3e,0x74
+    };
+    return startsWithXor(name, kXpPrefix, sizeof(kXpPrefix))
+            || startsWithXor(name, kLspPrefix, sizeof(kLspPrefix))
+            || startsWithXor(name, kEdPrefix, sizeof(kEdPrefix));
 }
 }
 
@@ -36,10 +56,32 @@ NmmpCheckStatus nmmpCheckFrameworkClasses(JNIEnv *env, jobject context) {
     if (!forName || env->ExceptionCheck()) return NMMP_CHECK_UNKNOWN;
     jclass missingClass = env->FindClass("java/lang/ClassNotFoundException");
     if (!missingClass || env->ExceptionCheck()) return NMMP_CHECK_UNKNOWN;
-    static const char *const names[] = {"de.robv.android.xposed.XposedBridge",
-            "org.lsposed.lspd.core.Main", "org.lsposed.lspd.nativebridge.HookBridge"};
-    for (const char *name : names) {
-        jstring text = env->NewStringUTF(name);
+    // XOR 0x5a: XposedBridge, LSPosed Main, LSPosed HookBridge
+    static const volatile uint8_t kXpBridge[] = {
+            0x3e,0x3f,0x74,0x28,0x35,0x38,0x2c,0x74,0x3b,0x34,0x3e,0x28,0x35,0x33,0x3e,0x74,
+            0x22,0x2a,0x35,0x29,0x3f,0x3e,0x74,0x02,0x2a,0x35,0x29,0x3f,0x3e,0x18,0x28,0x33,
+            0x3e,0x3d,0x3f
+    };
+    static const volatile uint8_t kLspMain[] = {
+            0x35,0x28,0x3d,0x74,0x36,0x29,0x2a,0x35,0x29,0x3f,0x3e,0x74,0x36,0x29,0x2a,0x3e,
+            0x74,0x39,0x35,0x28,0x3f,0x74,0x17,0x3b,0x33,0x34
+    };
+    static const volatile uint8_t kLspHook[] = {
+            0x35,0x28,0x3d,0x74,0x36,0x29,0x2a,0x35,0x29,0x3f,0x3e,0x74,0x36,0x29,0x2a,0x3e,
+            0x74,0x34,0x3b,0x2e,0x33,0x2c,0x3f,0x38,0x28,0x33,0x3e,0x3d,0x3f,0x74,0x12,0x35,
+            0x35,0x31,0x18,0x28,0x33,0x3e,0x3d,0x3f
+    };
+    struct EncodedName { const volatile uint8_t *bytes; size_t size; };
+    static const EncodedName targets[] = {
+            {kXpBridge, sizeof(kXpBridge)},
+            {kLspMain, sizeof(kLspMain)},
+            {kLspHook, sizeof(kLspHook)}
+    };
+    char decoded[64];
+    for (const auto &target : targets) {
+        decodeXor(target.bytes, target.size, decoded);
+        jstring text = env->NewStringUTF(decoded);
+        std::memset(decoded, 0, sizeof(decoded));
         if (!text || env->ExceptionCheck()) return NMMP_CHECK_UNKNOWN;
         jobject found = env->CallStaticObjectMethod(classClass, forName, text, JNI_FALSE, loader);
         env->DeleteLocalRef(text);

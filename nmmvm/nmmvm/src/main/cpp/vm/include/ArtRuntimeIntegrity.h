@@ -1,6 +1,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "ProcessMaps.h"
 
 enum class ArtIntegrityResult { NORMAL, SUSPICIOUS, MODIFIED, UNSUPPORTED };
 struct ArtRuntimeReport {
@@ -11,3 +12,4 @@ struct ArtRuntimeReport {
 bool nmmpArtRedirectTarget(const uint8_t original[32], const uint8_t runtime[32],
                            uintptr_t address, uintptr_t *target);
 ArtRuntimeReport nmmpCheckArtRuntimeIntegrity();
+ArtRuntimeReport nmmpCheckArtRuntimeIntegrityWithMaps(const NmmpMapsSnapshot *maps);

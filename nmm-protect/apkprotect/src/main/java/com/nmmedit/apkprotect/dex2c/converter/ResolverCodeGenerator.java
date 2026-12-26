@@ -305,16 +305,25 @@ public class ResolverCodeGenerator {
                 "\n" +
                 "static jstring dvmConstantString(JNIEnv *env, u4 idx) {\n" +
                 "    NMMP_INDEX(idx, gStringConstantIds);\n" +
-                "    NMMP_INDEX(gStringConstantIds[idx].idx, gStringIds);\n" +
                 "    if (__atomic_load_n(&gStringReady[idx], __ATOMIC_ACQUIRE)) {\n" +
                 "        return (jstring) (*env)->NewLocalRef(env, gStringConstants[idx]);\n" +
                 "    }\n" +
+                "    NMMP_INDEX(gStringConstantIds[idx].idx, gStringIds);\n" +
                 "\n" +
                 "    NMMP_TEMP_STRING text = nmmp_decode_string(env, gStringConstantIds[idx].idx);\n" +
                 "    if (!text) return NULL;\n" +
                 "    jstring local = (*env)->NewStringUTF(env, text);\n" +
                 "    vmStringCleanup(&text);\n" +
                 "    if (local == NULL) return NULL;\n" +
+                "    if (gVm.stringInternMethod != NULL) {\n" +
+                "        jstring interned = (jstring) (*env)->CallObjectMethod(env, local, gVm.stringInternMethod);\n" +
+                "        (*env)->DeleteLocalRef(env, local);\n" +
+                "        if (interned == NULL || (*env)->ExceptionCheck(env)) {\n" +
+                "            if (interned != NULL) (*env)->DeleteLocalRef(env, interned);\n" +
+                "            return NULL;\n" +
+                "        }\n" +
+                "        local = interned;\n" +
+                "    }\n" +
                 "    jstring candidate = (jstring) (*env)->NewGlobalRef(env, local);\n" +
                 "    if (candidate == NULL) {\n" +
                 "        (*env)->DeleteLocalRef(env, local);\n" +
@@ -344,12 +353,12 @@ public class ResolverCodeGenerator {
                 "}\n" +
                 "\n" +
                 "static jclass dvmResolveClass(JNIEnv *env, u4 idx) {\n" +
-                "    NMMP_INDEX(idx, gTypeIds);\n" +
                 "    NMMP_INDEX(idx, gClassIds);\n" +
-                "    NMMP_INDEX(gTypeIds[idx].idx, gStringIds);\n" +
-                "    NMMP_INDEX(gClassIds[idx].idx, gStringIds);\n" +
                 "    if (__atomic_load_n(&gClassReady[idx], __ATOMIC_ACQUIRE))\n" +
                 "        return (jclass) (*env)->NewLocalRef(env, gClasses[idx]);\n" +
+                "    NMMP_INDEX(idx, gTypeIds);\n" +
+                "    NMMP_INDEX(gTypeIds[idx].idx, gStringIds);\n" +
+                "    NMMP_INDEX(gClassIds[idx].idx, gStringIds);\n" +
                 "    NMMP_TEMP_STRING type = nmmp_decode_string(env, gTypeIds[idx].idx);\n" +
                 "    if (!type) return NULL;\n" +
                 "    jclass cached = getCacheClass(env, type);\n" +

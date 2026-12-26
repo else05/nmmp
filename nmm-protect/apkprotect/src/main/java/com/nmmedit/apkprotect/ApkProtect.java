@@ -1,10 +1,12 @@
 package com.nmmedit.apkprotect;
 
+import com.android.tools.smali.dexlib2.AccessFlags;
 import com.android.tools.smali.dexlib2.Opcodes;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedClassDef;
 import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.DexFile;
+import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.writer.io.FileDataStore;
 import com.android.tools.smali.dexlib2.writer.pool.DexPool;
 import com.android.zipflinger.*;
@@ -107,9 +109,12 @@ public class ApkProtect {
             }
 
             String applicationName = AxmlEdit.getApplicationName(manifestBytes);
-            final boolean generateApplication = applicationName.isEmpty();
+            final boolean generateApplication = applicationName.isEmpty()
+                    || ANDROID_APP_APPLICATION.equals(applicationName);
+            final String applicationType;
             if (generateApplication) {
                 applicationName = GENERATED_APPLICATION;
+                applicationType = null;
                 requireClassAbsent(files, classDotNameToType(applicationName));
                 manifestBytes = AxmlEdit.renameApplicationName(manifestBytes, applicationName);
                 if (manifestBytes == null) {
@@ -117,7 +122,9 @@ public class ApkProtect {
                 }
             } else {
                 applicationName = normalizeApplicationName(packageName, applicationName);
-                requireClassInDexFiles(files, classDotNameToType(applicationName));
+                applicationType = classDotNameToType(applicationName);
+                requireClassInDexFiles(files, applicationType);
+                requireAttachBaseContextInjectable(classAnalyzer, applicationType);
             }
 
 
@@ -127,7 +134,8 @@ public class ApkProtect {
                     instructionRewriter,
                     classAnalyzer,
                     apkFolders.getCodeGeneratedDir(),
-                    protectionContext);
+                    protectionContext,
+                    applicationType);
             CmakeUtils.writeProtectionManifestConfig(
                     apkFolders.getDex2cSrcDir(), protectionContext.buildManifest());
 
@@ -147,7 +155,7 @@ public class ApkProtect {
                     mainDexClassTypeSet,
                     60000,
                     apkFolders.getTempDexDir(),
-                    generateApplication ? null : classDotNameToType(applicationName));
+                    applicationType);
 
 
             final List<String> abis = getAbis(apkFile);
@@ -179,8 +187,8 @@ public class ApkProtect {
                     final ZipArchive zipArchive = new ZipArchive(outputApk.toPath());
             ) {
                 final ZipMap zipMap = ZipMap.from(apkFile.toPath());
-                //添加原apk不被修改的数据
-                zipCopy(zipMap, zipArchive, ZipSource.COMPRESSION_NO_CHANGE);
+                //添加原apk不被修改的数据（extractNativeLibs="false" 时保留 .so 的 4096 字节未压缩对齐）
+                zipCopy(zipMap, zipArchive, storeNativeLibraries);
 
                 //add AndroidManifest.xml
                 final Source androidManifestSource = Sources.from(new ByteArrayInputStream(manifestBytes), ANDROID_MANIFEST_XML, Deflater.DEFAULT_COMPRESSION);
@@ -459,7 +467,7 @@ public class ApkProtect {
         return newFile;
     }
 
-    private static void zipCopy(ZipMap zipMap, ZipArchive outArchive, int compressionLevel) throws IOException {
+    static void zipCopy(ZipMap zipMap, ZipArchive outArchive, boolean storeNativeLibraries) throws IOException {
         //忽略一些需要修改的文件
         final Pattern regex = Pattern.compile(
                 "classes(\\d)*\\.dex" +
@@ -467,12 +475,21 @@ public class ApkProtect {
                         "|AndroidManifest\\.xml");
         //处理后的zip数据
         final ZipSource zipSource = new ZipSource(zipMap);
-        for (String entryName : zipMap.getEntries().keySet()) {
+        for (Map.Entry<String, Entry> entry : zipMap.getEntries().entrySet()) {
+            final String entryName = entry.getKey();
             if (regex.matcher(entryName).matches() || ArtifactSigner.isReservedApkEntry(entryName)) {
                 continue;
             }
-            //不改变压缩数据,4字节对齐
-            zipSource.select(entryName, entryName, ZipSource.COMPRESSION_NO_CHANGE, 4);
+            final boolean isNativeLib = entryName.startsWith("lib/") && entryName.endsWith(".so");
+            if (storeNativeLibraries && isNativeLib) {
+                final int compression = entry.getValue().isCompressed()
+                        ? Deflater.NO_COMPRESSION
+                        : ZipSource.COMPRESSION_NO_CHANGE;
+                zipSource.select(entryName, entryName, compression, NATIVE_LIBRARY_ALIGNMENT);
+            } else {
+                //不改变压缩数据,4字节对齐
+                zipSource.select(entryName, entryName, ZipSource.COMPRESSION_NO_CHANGE, 4);
+            }
 
             //如果需要对apk尽可能压缩, 大概有两种优化:
             //1. 增加压缩级别(需要改zipflinger),可以对需要压缩的文件重新使用zopfli的deflate算法进行极致压缩, https://github.com/eustas/CafeUndZopfli.git
@@ -503,6 +520,43 @@ public class ApkProtect {
     private static void requireClassInDexFiles(List<File> dexFiles, String type) throws IOException {
         if (!containsClass(dexFiles, type)) {
             throw new IOException("Application class is not in the base APK dex files: " + type);
+        }
+    }
+
+    static void requireAttachBaseContextInjectable(ClassAnalyzer analyzer, String applicationType) throws IOException {
+        final ClassDef appClass = analyzer.getClassDef(applicationType);
+        if (appClass == null) {
+            return;
+        }
+        for (Method method : appClass.getVirtualMethods()) {
+            if ("attachBaseContext".equals(method.getName())
+                    && method.getParameterTypes().equals(
+                    Collections.singletonList(RegisterNativesUtilClassDef.CONTEXT_TYPE))
+                    && "V".equals(method.getReturnType())) {
+                return;
+            }
+        }
+        final Set<String> visited = new HashSet<>();
+        visited.add(applicationType);
+        String current = appClass.getSuperclass();
+        while (current != null && visited.add(current)) {
+            final ClassDef superClass = analyzer.getClassDef(current);
+            if (superClass == null) {
+                break;
+            }
+            for (Method method : superClass.getVirtualMethods()) {
+                if ("attachBaseContext".equals(method.getName())
+                        && method.getParameterTypes().equals(
+                        Collections.singletonList(RegisterNativesUtilClassDef.CONTEXT_TYPE))
+                        && "V".equals(method.getReturnType())) {
+                    if (AccessFlags.FINAL.isSet(method.getAccessFlags())) {
+                        throw new IOException("Cannot inject attachBaseContext into " + applicationType
+                                + ": ancestor " + current + " declares final attachBaseContext");
+                    }
+                    return;
+                }
+            }
+            current = superClass.getSuperclass();
         }
     }
 

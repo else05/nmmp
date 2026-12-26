@@ -55,7 +55,7 @@ target_compile_definitions(${LIBNMMVM_NAME} PRIVATE NMMP_PRIVATE_LINKER=1)
 if (NMMP_DIAGNOSTICS)
     target_compile_definitions(${LIBNMMVM_NAME} PRIVATE NMMP_DIAGNOSTICS=1)
 endif ()
-target_compile_options(${LIBNMMVM_NAME} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
+target_compile_options(${LIBNMMVM_NAME} PRIVATE -fwrapv "$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions;-fno-rtti>")
 
 target_link_libraries(${LIBNMMVM_NAME} log z dl)
 

@@ -3,6 +3,7 @@
 #include "Envelope.h"
 #include "Loader.h"
 #include "Once.h"
+#include "OuterGuard.h"
 #include "ProtectionManifestConfig.h"
 #include "Stage0.h"
 #include "vendor/monocypher/monocypher.h"
@@ -39,7 +40,9 @@ static int initialize(void *opaque) {
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
     uint64_t start = nanos();
 #endif
-    int error = -6;
+    int error = -7;
+    if (nmmp_outer_pre_unpack_check() != 0) goto failed;
+    error = -6;
     if (!nmmpRecoverStage0(nmmp_stage0_programs, nmmp_build_id, key)) goto failed;
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
     uint64_t recovered = nanos();

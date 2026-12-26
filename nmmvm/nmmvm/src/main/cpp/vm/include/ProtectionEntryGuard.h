@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "CheckLog.h"
-#define NMMP_ENTRY_GUARD_COUNT 9
+#define NMMP_ENTRY_GUARD_COUNT 14
 #define NMMP_ENTRY_GUARD_BYTES 32
 typedef struct {
     uintptr_t addresses[NMMP_ENTRY_GUARD_COUNT];
@@ -23,10 +23,12 @@ extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
 #endif
 // Expanded in each VMP wrapper, not a callable checking function.
 // Concurrent losers proceed; confirmed failure is terminal.
-#define NMMP_CHECK_PROTECTION_ENTRIES(allowed) do { \
+// Captures the monotonic timestamp into outNow so the wrapper can reuse it.
+#define NMMP_CHECK_PROTECTION_ENTRIES_NOW(allowed, outNow) do { \
     NmmpProtectionEntryGuard *nmmpGuard = &nmmpProtectionEntryGuard; \
     const NmmpProtectionEntryBaseline *nmmpBaseline = \
             __atomic_load_n(&nmmpGuard->baseline, __ATOMIC_ACQUIRE); \
+    (outNow) = 0; \
     (allowed) = __atomic_load_n(&nmmpGuard->ready, __ATOMIC_ACQUIRE) \
             && nmmpBaseline \
             && !__atomic_load_n(&nmmpGuard->failed, __ATOMIC_ACQUIRE); \
@@ -56,8 +58,15 @@ extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
                 } \
                 __atomic_store_n(&nmmpGuard->busy, 0, __ATOMIC_RELEASE); \
             } \
+            (outNow) = nmmpNow; \
         } else (allowed) = 0; \
         if (__atomic_load_n(&nmmpGuard->failed, __ATOMIC_ACQUIRE)) (allowed) = 0; \
     } \
+} while (0)
+
+#define NMMP_CHECK_PROTECTION_ENTRIES(allowed) do { \
+    uint64_t nmmpUnusedNow_ = 0; \
+    NMMP_CHECK_PROTECTION_ENTRIES_NOW((allowed), nmmpUnusedNow_); \
+    (void)nmmpUnusedNow_; \
 } while (0)
 #endif

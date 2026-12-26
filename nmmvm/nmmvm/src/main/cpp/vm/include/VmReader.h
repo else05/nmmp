@@ -23,8 +23,15 @@ public:
     VmReader &operator=(const VmReader &) = delete;
     ~VmReader() {
         for (unsigned domain = 0; domain < CACHE_DOMAIN_COUNT; ++domain) {
+            uint16_t valid = cacheValid_[domain];
+            if (!valid) continue;
             volatile uint64_t *wipe = cache_[domain];
-            for (unsigned slot = 0; slot < 8; ++slot) wipe[slot] = 0;
+            while (valid) {
+                const unsigned slot = static_cast<unsigned>(__builtin_ctz(valid));
+                wipe[slot] = 0;
+                valid &= static_cast<uint16_t>(valid - 1);
+            }
+            cacheValid_[domain] = 0;
         }
         volatile uint64_t *seed = &seed_; *seed = 0;
     }
@@ -42,19 +49,32 @@ public:
                 || (boundaries_ && kind(uint32_t(pc)) != NMMP_READER_FETCH)) { fail(); return false; }
         return true;
     }
+    bool fetchAt(int64_t pc, uint16_t *out) {
+        if (pc < 0 || uint64_t(pc) >= codeUnits() || !code_
+                || (boundaries_ && kind(uint32_t(pc)) != NMMP_READER_FETCH)) { fail(); return false; }
+        const uint16_t result = wordChecked(uint32_t(pc), NMMP_READER_FETCH);
+        *out = row_ ? uint16_t((result & 0xff00u) | row_[result & 255u]) : result;
+        return true;
+    }
     uint16_t instruction(int64_t pc) {
-        if (!target(pc)) return 0;
-        uint16_t result = word(pc, NMMP_READER_FETCH);
-        return row_ ? (result & 0xff00) | row_[result & 255] : result;
+        uint16_t result = 0;
+        return fetchAt(pc, &result) ? result : 0;
     }
     uint16_t operand(uint32_t pc, uint32_t delta) {
         if (boundaries_) {
-            if (!delta || delta > 4 || uint64_t(pc) + delta >= codeUnits()) { fail(); return 0; }
-            for (uint32_t i = 1; i <= delta; ++i) {
-                unsigned domain = kind(pc + i);
+            if (!delta || delta > 4 || uint64_t(pc) + delta >= codeUnits() || !code_) { fail(); return 0; }
+            if (delta == 1) {
+                const unsigned domain = kind(pc + 1);
                 if (domain != NMMP_READER_OPERAND && domain != NMMP_READER_WIDE) { fail(); return 0; }
+                return wordChecked(pc + 1, domain);
             }
-            return word(uint64_t(pc) + delta, kind(pc + delta));
+            unsigned targetDomain = 0;
+            for (uint32_t i = 1; i <= delta; ++i) {
+                const unsigned domain = kind(pc + i);
+                if (domain != NMMP_READER_OPERAND && domain != NMMP_READER_WIDE) { fail(); return 0; }
+                targetDomain = domain;
+            }
+            return wordChecked(pc + delta, targetDomain);
         }
         return word(uint64_t(pc) + delta, NMMP_READER_OPERAND);
     }
@@ -72,6 +92,28 @@ public:
         if (!code_ || !range(offset, 1, codeBytes_)) { fail(); return 0; }
         if (boundaries_ && kind(uint32_t(offset / 2)) != NMMP_READER_PAYLOAD) { fail(); return 0; }
         return decode(code_[offset], uint32_t(offset), NMMP_READER_PAYLOAD);
+    }
+    bool payloadBytes(uint64_t offset, uint8_t *dst, size_t count) {
+        if (!count) return true;
+        if (!code_ || !dst || !range(offset, count, codeBytes_)) { fail(); return false; }
+        if (!boundaries_) {
+            for (size_t i = 0; i < count; ++i) dst[i] = code_[offset + i];
+            return true;
+        }
+        const uint32_t firstUnit = uint32_t(offset / 2);
+        const uint32_t lastUnit = uint32_t((offset + count - 1) / 2);
+        for (uint32_t u = firstUnit; u <= lastUnit; ++u) {
+            if (kind(u) != NMMP_READER_PAYLOAD) { fail(); return false; }
+        }
+        size_t i = 0;
+        while (i < count) {
+            const uint32_t pos = uint32_t(offset + i);
+            const uint64_t ks = keyBlock(pos, NMMP_READER_PAYLOAD);
+            for (unsigned lane = pos & 7u; lane < 8u && i < count; ++lane, ++i) {
+                dst[i] = code_[offset + i] ^ uint8_t(ks >> (lane * 8u));
+            }
+        }
+        return true;
     }
     bool payloadRange(int64_t pc, uint64_t bytes) {
         if (pc < 0) { fail(); return false; }
@@ -97,6 +139,7 @@ public:
 
 private:
     static const unsigned CACHE_DOMAIN_COUNT = NMMP_READER_TRIES;
+    static const unsigned CACHE_SLOTS = 16;
 
     unsigned kind(uint32_t pc) const { return (boundaries_[pc / 2] >> ((pc & 1) * 4)) & 15; }
     static uint64_t mix(uint64_t x) {
@@ -104,32 +147,39 @@ private:
         x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
         return x ^ (x >> 31);
     }
-    uint8_t decode(uint8_t byte, uint32_t pos, uint32_t domain) {
-        if (!boundaries_) return byte;
+    uint64_t keyBlock(uint32_t pos, uint32_t domain) {
         const unsigned cacheDomain = domain - NMMP_READER_FETCH;
-        uint32_t window = pos & ~uint32_t(63);
-        if (cacheWindow_[cacheDomain] != window) {
-            cacheWindow_[cacheDomain] = window;
-            cacheValid_[cacheDomain] = 0;
-        }
-        unsigned slot = (pos & 63) / 8;
-        if (!(cacheValid_[cacheDomain] & (1u << slot))) {
+        const uint32_t block = pos >> 3;
+        const unsigned slot = block & (CACHE_SLOTS - 1);
+        const uint32_t tag = block >> 4;
+        const uint16_t bit = static_cast<uint16_t>(1u << slot);
+        if (!(cacheValid_[cacheDomain] & bit) || cacheTag_[cacheDomain][slot] != tag) {
 #if defined(NMMP_VM_READER_TEST)
             ++cacheMisses_;
 #endif
-            uint64_t input = seed_ ^ (uint64_t(domain) * UINT64_C(0xd6e8feb86659fd93));
-            cache_[cacheDomain][slot] = mix(input ^ (pos / 8));
-            cacheValid_[cacheDomain] |= 1u << slot;
+            const uint64_t input = seed_ ^ (uint64_t(domain) * UINT64_C(0xd6e8feb86659fd93));
+            cache_[cacheDomain][slot] = mix(input ^ block);
+            cacheTag_[cacheDomain][slot] = tag;
+            cacheValid_[cacheDomain] |= bit;
         }
-        return byte ^ uint8_t(cache_[cacheDomain][slot] >> ((pos & 7) * 8));
+        return cache_[cacheDomain][slot];
+    }
+    uint8_t decode(uint8_t byte, uint32_t pos, uint32_t domain) {
+        if (!boundaries_) return byte;
+        return byte ^ uint8_t(keyBlock(pos, domain) >> ((pos & 7u) * 8u));
+    }
+    uint16_t wordChecked(uint32_t pc, uint32_t domain) {
+        const uint32_t pos = pc * 2;
+        const uint16_t raw = uint16_t(code_[pos]) | (uint16_t(code_[pos + 1]) << 8);
+        if (!boundaries_) return raw;
+        const uint64_t ks = keyBlock(pos, domain);
+        return raw ^ uint16_t(ks >> ((pos & 7u) * 8u));
     }
     uint16_t word(int64_t pc, uint32_t domain) {
         if (pc < 0 || !code_ || !range(uint64_t(pc) * 2, 2, codeBytes_)) {
             fail(); return 0;
         }
-        uint64_t pos = uint64_t(pc) * 2;
-        uint16_t low = decode(code_[pos], uint32_t(pos), domain);
-        return low | (uint16_t(decode(code_[pos + 1], uint32_t(pos + 1), domain)) << 8);
+        return wordChecked(uint32_t(pc), domain);
     }
     uint32_t leb(uint32_t &cursor, bool isSigned) {
         uint32_t value = 0;
@@ -155,9 +205,9 @@ private:
     const uint8_t *boundaries_ = nullptr;
     const uint8_t *row_ = nullptr;
     uint64_t seed_ = 0;
-    uint64_t cache_[CACHE_DOMAIN_COUNT][8] = {};
-    uint32_t cacheWindow_[CACHE_DOMAIN_COUNT] = {};
-    uint8_t cacheValid_[CACHE_DOMAIN_COUNT] = {};
+    uint16_t cacheValid_[CACHE_DOMAIN_COUNT] = {};
+    uint32_t cacheTag_[CACHE_DOMAIN_COUNT][CACHE_SLOTS];
+    uint64_t cache_[CACHE_DOMAIN_COUNT][CACHE_SLOTS];
 #if defined(NMMP_VM_READER_TEST)
     uint32_t cacheMisses_ = 0;
 #endif

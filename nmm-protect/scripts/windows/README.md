@@ -6,7 +6,7 @@
 
 推荐工具版本：
 
-- JDK 21（最低应支持标准 Ed25519）；
+- JDK 17 用于 Gradle 构建；运行保护器可使用 JDK 17 或 21（需支持标准 Ed25519）；
 - Android SDK：`D:\Android\SDK`；
 - Android NDK：`27.0.12077973`；
 - CMake/Ninja：Android SDK 内的 CMake `3.22.1`；
@@ -25,7 +25,7 @@ env 文件中的相对工具、JAR、密钥和敏感方法清单路径以 env �
 
 | 配置项 | 必需 | 默认值/选项 | 用途 |
 | --- | --- | --- | --- |
-| `JAVA_HOME` | 构建 JAR 时建议 | 无 | JDK 根目录，`build-nmmp.ps1` 会把其 `bin` 加入当前进程 PATH。 |
+| `JAVA_HOME` | 构建 JAR 时建议 | 无 | 构建用 JDK 17 根目录，`build-nmmp.ps1` 会把其 `bin` 加入当前进程 PATH。 |
 | `JAVA_EXE` | 否 | `java` | `nmmp.cmd` 启动保护器所用的 Java 可执行文件。 |
 | `ANDROID_HOME` | 是 | `D:\Android\SDK` | Android SDK 根目录。 |
 | `ANDROID_SDK_HOME` | 否 | 与 `ANDROID_HOME` 相同 | 旧代码兼容别名。 |
@@ -35,6 +35,8 @@ env 文件中的相对工具、JAR、密钥和敏感方法清单路径以 env �
 | `NMMP_PROJECT_ROOT` | 构建 JAR 时必需 | 当前机器项目路径 | 源码仓库根目录。 |
 | `NMMP_JAR` | 处理 APK 时必需 | `D:\Android\SDK_WSL\nmmp\vm-protect.jar` | `nmmp.cmd` 实际执行的 JAR。目录名保留历史名称，但构建过程不再使用 WSL。 |
 | `NMMP_DEPLOY_JAR` | 否 | 无 | `build-nmmp.ps1` 的部署目标；设置后会同时更新同目录 `tools\vmsrc.zip`。 |
+
+保护器 wrapper 固定为 Gradle 7.3，不能用 Java 21 启动，否则会在编译 `settings.gradle` 时报告 `Unsupported class file major version 65`。请将 `JAVA_HOME` 指向 JDK 17；`JAVA_EXE` 独立控制运行保护器时使用的 Java，可继续指向 JDK 21。
 
 ### 保护行为配置
 

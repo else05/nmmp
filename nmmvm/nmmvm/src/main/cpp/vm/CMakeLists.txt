@@ -48,6 +48,7 @@ set(LIBNMMVM_NAME "nmmvm" CACHE INTERNAL "lib nmmvm name")
 
 
 add_library(${LIBNMMVM_NAME} SHARED ${VM_SRC_FILES})
+target_compile_options(${LIBNMMVM_NAME} PRIVATE -fwrapv)
 set(NMMP_CRYPTO_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../nmm-protect/mksrc/loader/vendor/monocypher")
 target_sources(${LIBNMMVM_NAME} PRIVATE "${NMMP_CRYPTO_SOURCE}/monocypher.c" "${NMMP_CRYPTO_SOURCE}/monocypher-ed25519.c")
 target_include_directories(${LIBNMMVM_NAME} PRIVATE "${NMMP_CRYPTO_SOURCE}")

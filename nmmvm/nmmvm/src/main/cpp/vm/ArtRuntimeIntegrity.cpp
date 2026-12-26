@@ -2,11 +2,13 @@
 #define _GNU_SOURCE
 #endif
 #include "ArtRuntimeIntegrity.h"
+#include "Arm64Syscall.h"
 #include "ProcessMaps.h"
 #include "ProcessMemory.h"
 #include "CheckLog.h"
 #include <elf.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/mman.h>
@@ -20,9 +22,6 @@
 #endif
 
 namespace {
-static bool range(uint64_t offset, uint64_t count, size_t size) {
-    return offset <= size && count <= size - offset;
-}
 static int64_t signedBits(uint32_t value, unsigned bits) {
     const int64_t sign = INT64_C(1) << (bits - 1);
     return (static_cast<int64_t>(value) ^ sign) - sign;
@@ -38,11 +37,62 @@ static bool addOffset(uintptr_t address, int64_t offset, uintptr_t *out) {
     }
     return true;
 }
-static bool symbol(const uint8_t *file, size_t size, const Elf64_Ehdr &header,
-                   const char *name, Elf64_Sym *out) {
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+static bool range(uint64_t offset, uint64_t count, size_t size) {
+    return offset <= size && count <= size - offset;
+}
+static void decodeXorArt(const volatile uint8_t *encoded, size_t size, char *out) {
+    for (size_t i = 0; i < size; ++i) out[i] = static_cast<char>(encoded[i] ^ 0x5a);
+    out[size] = '\0';
+}
+// XOR 0x5a: "/system/lib64/libart.so"
+static const volatile uint8_t kEncodedLibArtPath[] = {
+    0x75,0x29,0x23,0x29,0x2e,0x3f,0x37,0x75,0x36,0x33,0x38,0x6c,0x6e,0x75,0x36,0x33,0x38,0x3b,0x28,0x2e,0x74,0x29,0x35
+};
+// XOR 0x5a: art_quick_generic_jni_trampoline, art_quick_to_interpreter_bridge, art_quick_resolution_trampoline
+static const volatile uint8_t kEncodedTramp0[] = {
+    0x3b,0x28,0x2e,0x05,0x2b,0x2f,0x33,0x39,0x31,0x05,0x3d,0x3f,0x34,0x3f,0x28,0x33,0x39,0x05,0x30,0x34,0x33,0x05,0x2e,0x28,0x3b,0x37,0x2a,0x35,0x36,0x33,0x34,0x3f
+};
+static const volatile uint8_t kEncodedTramp1[] = {
+    0x3b,0x28,0x2e,0x05,0x2b,0x2f,0x33,0x39,0x31,0x05,0x2e,0x35,0x05,0x33,0x34,0x2e,0x3f,0x28,0x2a,0x28,0x3f,0x2e,0x3f,0x28,0x05,0x38,0x28,0x33,0x3e,0x3d,0x3f
+};
+static const volatile uint8_t kEncodedTramp2[] = {
+    0x3b,0x28,0x2e,0x05,0x2b,0x2f,0x33,0x39,0x31,0x05,0x28,0x3f,0x29,0x35,0x36,0x2f,0x2e,0x33,0x35,0x34,0x05,0x2e,0x28,0x3b,0x37,0x2a,0x35,0x36,0x33,0x34,0x3f
+};
+struct EncodedArtSymbol { const volatile uint8_t *bytes; size_t size; };
+static const EncodedArtSymbol kEncodedTrampolines[3] = {
+    {kEncodedTramp0, sizeof(kEncodedTramp0)},
+    {kEncodedTramp1, sizeof(kEncodedTramp1)},
+    {kEncodedTramp2, sizeof(kEncodedTramp2)}
+};
+
+struct TrampolineBaseline {
+    bool valid;
+    uintptr_t address;
+    uint8_t original[32];
+};
+
+struct ArtRuntimeBaselineCache {
+    bool initialized;
+    TrampolineBaseline points[3];
+};
+
+static pthread_mutex_t gArtBaselineLock = PTHREAD_MUTEX_INITIALIZER;
+static ArtRuntimeBaselineCache gArtBaseline = {};
+
+// Single-pass symbol table lookup for all 3 trampoline symbols.
+static void findTrampolineSymbols(const uint8_t *file, size_t size, const Elf64_Ehdr &header,
+                                  Elf64_Sym out[3], bool found[3]) {
+    for (unsigned k = 0; k < 3; ++k) found[k] = false;
     if (header.e_shentsize != sizeof(Elf64_Shdr) || !header.e_shnum
-            || !range(header.e_shoff, uint64_t(header.e_shnum) * sizeof(Elf64_Shdr), size)) return false;
-    for (unsigned i = 0; i < header.e_shnum; ++i) {
+            || !range(header.e_shoff, uint64_t(header.e_shnum) * sizeof(Elf64_Shdr), size)) return;
+    char names[3][40];
+    for (unsigned k = 0; k < 3; ++k) {
+        decodeXorArt(kEncodedTrampolines[k].bytes, kEncodedTrampolines[k].size, names[k]);
+    }
+    unsigned remaining = 3;
+    for (unsigned i = 0; i < header.e_shnum && remaining; ++i) {
         Elf64_Shdr section;
         memcpy(&section, file + header.e_shoff + i * sizeof(section), sizeof(section));
         if (section.sh_type != SHT_DYNSYM && section.sh_type != SHT_SYMTAB) continue;
@@ -51,17 +101,135 @@ static bool symbol(const uint8_t *file, size_t size, const Elf64_Ehdr &header,
         Elf64_Shdr strings;
         memcpy(&strings, file + header.e_shoff + section.sh_link * sizeof(strings), sizeof(strings));
         if (strings.sh_type != SHT_STRTAB || !range(strings.sh_offset, strings.sh_size, size)) continue;
-        for (uint64_t offset = 0; offset < section.sh_size; offset += sizeof(Elf64_Sym)) {
+        for (uint64_t offset = 0; offset < section.sh_size && remaining; offset += sizeof(Elf64_Sym)) {
             Elf64_Sym entry;
             memcpy(&entry, file + section.sh_offset + offset, sizeof(entry));
-            if (entry.st_shndx == SHN_UNDEF || entry.st_name >= strings.sh_size) continue;
+            if (entry.st_shndx == SHN_UNDEF || entry.st_name >= strings.sh_size || entry.st_size < 32) continue;
             const char *text = reinterpret_cast<const char *>(file + strings.sh_offset + entry.st_name);
             if (!memchr(text, 0, strings.sh_size - entry.st_name)) continue;
-            if (!strcmp(text, name) && entry.st_size >= 32) { *out = entry; return true; }
+            for (unsigned k = 0; k < 3; ++k) {
+                if (!found[k] && !strcmp(text, names[k])) {
+                    out[k] = entry;
+                    found[k] = true;
+                    --remaining;
+                    break;
+                }
+            }
         }
     }
-    return false;
+    memset(names, 0, sizeof(names));
 }
+
+static void initBaselineLocked(const NmmpMapsSnapshot *callerMaps) {
+    if (gArtBaseline.initialized) return;
+    const int api = android_get_device_api_level();
+    if (api != 26 && api != 27) {
+        gArtBaseline.initialized = true;
+        return;
+    }
+    char libArtPath[sizeof(kEncodedLibArtPath) + 1];
+    decodeXorArt(kEncodedLibArtPath, sizeof(kEncodedLibArtPath), libArtPath);
+    const long fdLong = nmmpRawOpenAt(AT_FDCWD, libArtPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+    if (fdLong < 0) {
+        memset(libArtPath, 0, sizeof(libArtPath));
+        return;
+    }
+    const int fd = static_cast<int>(fdLong);
+    struct stat statbuf = {};
+    if (nmmpRawFstat(fd, &statbuf) || !S_ISREG(statbuf.st_mode) || statbuf.st_size < sizeof(Elf64_Ehdr)
+            || statbuf.st_size > 64 * 1024 * 1024) {
+        nmmpRawClose(fd);
+        memset(libArtPath, 0, sizeof(libArtPath));
+        gArtBaseline.initialized = true;
+        return;
+    }
+    const size_t size = static_cast<size_t>(statbuf.st_size);
+    const auto *file = static_cast<const uint8_t *>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
+    nmmpRawClose(fd);
+    if (file == MAP_FAILED) {
+        memset(libArtPath, 0, sizeof(libArtPath));
+        return;
+    }
+
+    NmmpMapsSnapshot *ownedMaps = nullptr;
+    const NmmpMapsSnapshot *maps = (callerMaps && callerMaps->status == NMMP_MAPS_COMPLETE)
+            ? callerMaps : nullptr;
+    if (!maps) {
+        ownedMaps = static_cast<NmmpMapsSnapshot *>(malloc(sizeof(NmmpMapsSnapshot)));
+        if (!ownedMaps) {
+            munmap(const_cast<uint8_t *>(file), size);
+            return;
+        }
+        nmmpReadProcessMaps(ownedMaps);
+        maps = ownedMaps;
+    }
+
+    if (maps->status == NMMP_MAPS_COMPLETE) {
+        Elf64_Ehdr header;
+        memcpy(&header, file, sizeof(header));
+        bool valid = !memcmp(header.e_ident, ELFMAG, SELFMAG)
+                && header.e_ident[EI_CLASS] == ELFCLASS64 && header.e_ident[EI_DATA] == ELFDATA2LSB
+                && header.e_machine == EM_AARCH64 && header.e_type == ET_DYN
+                && header.e_phentsize == sizeof(Elf64_Phdr) && header.e_phnum && header.e_phnum <= 128
+                && range(header.e_phoff, uint64_t(header.e_phnum) * sizeof(Elf64_Phdr), size);
+        Elf64_Phdr loads[128];
+        unsigned count = 0;
+        if (valid) for (unsigned i = 0; i < header.e_phnum; ++i) {
+            Elf64_Phdr entry;
+            memcpy(&entry, file + header.e_phoff + i * sizeof(entry), sizeof(entry));
+            if (!range(entry.p_offset, entry.p_filesz, size)) { valid = false; break; }
+            if (entry.p_type == PT_LOAD) loads[count++] = entry;
+            if (entry.p_type == PT_DYNAMIC) {
+                for (uint64_t off = 0; off + sizeof(Elf64_Dyn) <= entry.p_filesz; off += sizeof(Elf64_Dyn)) {
+                    Elf64_Dyn item;
+                    memcpy(&item, file + entry.p_offset + off, sizeof(item));
+                    if (item.d_tag == DT_NULL) break;
+                    if (item.d_tag == DT_TEXTREL || (item.d_tag == DT_FLAGS && (item.d_un.d_val & DF_TEXTREL))) {
+                        valid = false;
+                    }
+                }
+            }
+        }
+        if (valid) {
+            Elf64_Sym syms[3] = {};
+            bool found[3] = {};
+            findTrampolineSymbols(file, size, header, syms, found);
+            for (unsigned k = 0; k < 3; ++k) {
+                if (!found[k]) {
+                    NMMP_CHECK_LOG("point=%u status=UNSUPPORTED reason=symbol_unavailable", k);
+                    continue;
+                }
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto &load = loads[i];
+                    if (!(load.p_flags & PF_X) || syms[k].st_value < load.p_vaddr
+                            || !range(syms[k].st_value - load.p_vaddr, 32, load.p_filesz)) continue;
+                    const uint64_t offset = load.p_offset + syms[k].st_value - load.p_vaddr;
+                    for (size_t m = 0; m < maps->count; ++m) {
+                        const auto &mapping = maps->entries[m];
+                        if (!(mapping.permissions & NMMP_MAP_EXEC)
+                                || strcmp(nmmpMappingName(maps, &mapping), libArtPath)
+                                || mapping.inode != static_cast<uint64_t>(statbuf.st_ino)
+                                || mapping.deviceMajor != major(statbuf.st_dev)
+                                || mapping.deviceMinor != minor(statbuf.st_dev)
+                                || offset < mapping.offset
+                                || !range(offset - mapping.offset, 32, mapping.end - mapping.start)) continue;
+                        gArtBaseline.points[k].address =
+                                mapping.start + static_cast<uintptr_t>(offset - mapping.offset);
+                        memcpy(gArtBaseline.points[k].original, file + offset, 32);
+                        gArtBaseline.points[k].valid = true;
+                        break;
+                    }
+                    break;
+                }
+            }
+        }
+        gArtBaseline.initialized = true;
+    }
+    memset(libArtPath, 0, sizeof(libArtPath));
+    free(ownedMaps);
+    munmap(const_cast<uint8_t *>(file), size);
+}
+#endif
 }
 
 bool nmmpArtRedirectTarget(const uint8_t original[32], const uint8_t runtime[32],
@@ -95,96 +263,78 @@ bool nmmpArtRedirectTarget(const uint8_t original[32], const uint8_t runtime[32]
     return false;
 }
 
-ArtRuntimeReport nmmpCheckArtRuntimeIntegrity() {
+ArtRuntimeReport nmmpCheckArtRuntimeIntegrityWithMaps(const NmmpMapsSnapshot *callerMaps) {
     ArtRuntimeReport report = {ArtIntegrityResult::UNSUPPORTED, 0, 0, 0};
 #if !defined(__ANDROID__) || !defined(__aarch64__)
+    (void)callerMaps;
     return report;
 #else
-    if (android_get_device_api_level() != 27) return report;
-    const char *path = "/system/lib64/libart.so";
-    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return report;
-    struct stat statbuf;
-    if (fstat(fd, &statbuf) || !S_ISREG(statbuf.st_mode) || statbuf.st_size < sizeof(Elf64_Ehdr)
-            || statbuf.st_size > 64 * 1024 * 1024) { close(fd); return report; }
-    const size_t size = static_cast<size_t>(statbuf.st_size);
-    const auto *file = static_cast<const uint8_t *>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
-    close(fd);
-    if (file == MAP_FAILED) return report;
-    auto *maps = static_cast<NmmpMapsSnapshot *>(malloc(sizeof(NmmpMapsSnapshot)));
-    if (!maps) { munmap(const_cast<uint8_t *>(file), size); return report; }
-    nmmpReadProcessMaps(maps);
-    Elf64_Ehdr header; memcpy(&header, file, sizeof(header));
-    bool valid = maps->status == NMMP_MAPS_COMPLETE && !memcmp(header.e_ident, ELFMAG, SELFMAG)
-            && header.e_ident[EI_CLASS] == ELFCLASS64 && header.e_ident[EI_DATA] == ELFDATA2LSB
-            && header.e_machine == EM_AARCH64 && header.e_type == ET_DYN
-            && header.e_phentsize == sizeof(Elf64_Phdr) && header.e_phnum && header.e_phnum <= 128
-            && range(header.e_phoff, uint64_t(header.e_phnum) * sizeof(Elf64_Phdr), size);
-    Elf64_Phdr loads[128]; unsigned count = 0;
-    if (valid) for (unsigned i = 0; i < header.e_phnum; ++i) {
-        Elf64_Phdr entry; memcpy(&entry, file + header.e_phoff + i * sizeof(entry), sizeof(entry));
-        if (!range(entry.p_offset, entry.p_filesz, size)) { valid = false; break; }
-        if (entry.p_type == PT_LOAD) loads[count++] = entry;
-        if (entry.p_type == PT_DYNAMIC) {
-            for (uint64_t off = 0; off + sizeof(Elf64_Dyn) <= entry.p_filesz; off += sizeof(Elf64_Dyn)) {
-                Elf64_Dyn item; memcpy(&item, file + entry.p_offset + off, sizeof(item));
-                if (item.d_tag == DT_NULL) break;
-                if (item.d_tag == DT_TEXTREL || (item.d_tag == DT_FLAGS && (item.d_un.d_val & DF_TEXTREL))) valid = false;
-            }
-        }
+    const int api = android_get_device_api_level();
+    if (api != 26 && api != 27) return report;
+
+    TrampolineBaseline points[3] = {};
+    pthread_mutex_lock(&gArtBaselineLock);
+    if (!gArtBaseline.initialized) {
+        initBaselineLocked(callerMaps);
     }
-    static const char *names[] = {"art_quick_generic_jni_trampoline", "art_quick_to_interpreter_bridge",
-                                  "art_quick_resolution_trampoline"};
-    if (valid) for (const char *name : names) {
-        Elf64_Sym entry;
-        if (!symbol(file, size, header, name, &entry)) {
-            NMMP_CHECK_LOG("point=%s status=UNSUPPORTED reason=symbol_unavailable", name);
+    memcpy(points, gArtBaseline.points, sizeof(points));
+    pthread_mutex_unlock(&gArtBaselineLock);
+
+    NmmpMapsSnapshot *lazyMaps = nullptr;
+    const NmmpMapsSnapshot *maps = (callerMaps && callerMaps->status == NMMP_MAPS_COMPLETE)
+            ? callerMaps : nullptr;
+
+    char libArtPath[sizeof(kEncodedLibArtPath) + 1];
+    decodeXorArt(kEncodedLibArtPath, sizeof(kEncodedLibArtPath), libArtPath);
+
+    for (unsigned k = 0; k < 3; ++k) {
+        if (!points[k].valid) {
+            NMMP_CHECK_LOG("point=%u status=UNSUPPORTED reason=baseline_unavailable", k);
             continue;
         }
-        bool compared = false;
-        for (unsigned i = 0; i < count; ++i) {
-            const auto &load = loads[i];
-            if (!(load.p_flags & PF_X) || entry.st_value < load.p_vaddr
-                    || !range(entry.st_value - load.p_vaddr, 32, load.p_filesz)) continue;
-            const uint64_t offset = load.p_offset + entry.st_value - load.p_vaddr;
-            const uint8_t *original = file + offset;
-            for (size_t m = 0; m < maps->count; ++m) {
-                const auto &mapping = maps->entries[m];
-                if (!(mapping.permissions & NMMP_MAP_EXEC) || strcmp(nmmpMappingName(maps, &mapping), path)
-                        || mapping.inode != static_cast<uint64_t>(statbuf.st_ino)
-                        || mapping.deviceMajor != major(statbuf.st_dev) || mapping.deviceMinor != minor(statbuf.st_dev)
-                        || offset < mapping.offset || !range(offset - mapping.offset, 32, mapping.end - mapping.start)) continue;
-                const uintptr_t address = mapping.start + static_cast<uintptr_t>(offset - mapping.offset);
-                uint8_t runtime[32];
-                struct iovec local = {runtime, sizeof(runtime)}, remote = {reinterpret_cast<void *>(address), sizeof(runtime)};
-                ssize_t bytes;
-                unsigned interruptions = 0;
-                do { bytes = nmmpReadSelfMemory(&local, &remote); }
-                while (bytes < 0 && errno == EINTR && ++interruptions <= 64);
-                if (bytes != sizeof(runtime)) break;
-                ++report.checked;
-                compared = true;
-                NMMP_CHECK_LOG("point=%s status=%s bytes=32", name,
-                               memcmp(original, runtime, sizeof(runtime)) ? "MODIFIED" : "PASS");
-                if (memcmp(original, runtime, sizeof(runtime))) {
-                    ++report.modified;
-                    uintptr_t target;
-                    if (nmmpArtRedirectTarget(original, runtime, address, &target)) {
-                        const auto *owner = nmmpFindMapping(maps, target);
-                        if (!owner || !(owner->permissions & NMMP_MAP_EXEC)
-                                || strcmp(nmmpMappingName(maps, owner), path)) ++report.externalTargets;
-                    }
-                    NMMP_CHECK_LOG("ART_ENTRY_MODIFIED name=%s redirect_external=%u", name, report.externalTargets);
-                }
-                break;
-            }
-            break;
+        uint8_t runtime[32];
+        struct iovec local = {runtime, sizeof(runtime)};
+        struct iovec remote = {reinterpret_cast<void *>(points[k].address), sizeof(runtime)};
+        ssize_t bytes;
+        unsigned interruptions = 0;
+        do { bytes = nmmpReadSelfMemory(&local, &remote); }
+        while (bytes < 0 && errno == EINTR && ++interruptions <= 64);
+        if (bytes != sizeof(runtime)) {
+            NMMP_CHECK_LOG("point=%u status=UNSUPPORTED reason=read_unavailable", k);
+            continue;
         }
-        if (!compared) NMMP_CHECK_LOG("point=%s status=UNSUPPORTED reason=baseline_or_read_unavailable", name);
+        ++report.checked;
+        const bool modified = memcmp(points[k].original, runtime, sizeof(runtime)) != 0;
+        NMMP_CHECK_LOG("point=%u status=%s bytes=32", k, modified ? "MODIFIED" : "PASS");
+        if (modified) {
+            ++report.modified;
+            uintptr_t target;
+            if (nmmpArtRedirectTarget(points[k].original, runtime, points[k].address, &target)) {
+                if (!maps) {
+                    lazyMaps = static_cast<NmmpMapsSnapshot *>(malloc(sizeof(NmmpMapsSnapshot)));
+                    if (lazyMaps) {
+                        nmmpReadProcessMaps(lazyMaps);
+                        if (lazyMaps->status == NMMP_MAPS_COMPLETE) maps = lazyMaps;
+                    }
+                }
+                const auto *owner = maps ? nmmpFindMapping(maps, target) : nullptr;
+                if (!owner || !(owner->permissions & NMMP_MAP_EXEC)
+                        || strcmp(nmmpMappingName(maps, owner), libArtPath)) {
+                    ++report.externalTargets;
+                }
+            }
+            NMMP_CHECK_LOG("ART_ENTRY_MODIFIED point=%u redirect_external=%u",
+                           k, report.externalTargets);
+        }
     }
+    memset(libArtPath, 0, sizeof(libArtPath));
+    free(lazyMaps);
     report.result = report.modified ? ArtIntegrityResult::MODIFIED
             : report.checked == 3 ? ArtIntegrityResult::NORMAL : ArtIntegrityResult::UNSUPPORTED;
-    free(maps); munmap(const_cast<uint8_t *>(file), size);
     return report;
 #endif
+}
+
+ArtRuntimeReport nmmpCheckArtRuntimeIntegrity() {
+    return nmmpCheckArtRuntimeIntegrityWithMaps(nullptr);
 }

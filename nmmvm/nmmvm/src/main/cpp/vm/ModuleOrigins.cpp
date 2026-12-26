@@ -3,6 +3,7 @@
 #endif
 #include "ModuleOrigins.h"
 #include "PrivateLoaderState.h"
+#include "VmCodecConfig.h"
 #include <link.h>
 #include <cstring>
 #include <cstdlib>
@@ -10,6 +11,16 @@
 namespace {
 bool prefix(const char *value, const char *start) {
     return !std::strncmp(value, start, std::strlen(start));
+}
+bool prefixXor(const char *value, const volatile uint8_t *encoded, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        if (!value[i] || (static_cast<uint8_t>(value[i]) ^ 0x5a) != encoded[i]) return false;
+    }
+    return true;
+}
+bool hasSuffix(const char *value, size_t length, const char *suffix) {
+    const size_t suffixLength = std::strlen(suffix);
+    return length >= suffixLength && !std::memcmp(value + length - suffixLength, suffix, suffixLength);
 }
 bool contains(const NmmpLoadedModule &module, uintptr_t address) {
     for (size_t i = 0; i < module.count; ++i)
@@ -26,7 +37,22 @@ int collect(dl_phdr_info *info, size_t size, void *opaque) {
     // API27 can enumerate a linker placeholder with no program headers.
     // It contributes no ranges; maps can still label the linker diagnostically.
     if (!info->dlpi_phnum) return 0;
-    if (!info->dlpi_phdr || result->count == 256) { result->complete = false; return 1; }
+    if (!info->dlpi_phdr || result->count >= NMMP_MAX_LOADED_MODULES) {
+        result->complete = false;
+        return 1;
+    }
+    if (result->count == result->capacity) {
+        size_t nextCapacity = result->capacity ? result->capacity * 2 : 64;
+        if (nextCapacity > NMMP_MAX_LOADED_MODULES) nextCapacity = NMMP_MAX_LOADED_MODULES;
+        auto *grown = static_cast<NmmpLoadedModule *>(
+                std::realloc(result->modules, nextCapacity * sizeof(NmmpLoadedModule)));
+        if (!grown) {
+            result->complete = false;
+            return 1;
+        }
+        result->modules = grown;
+        result->capacity = nextCapacity;
+    }
     NmmpLoadedModule &module = result->modules[result->count];
     module.count = 0;
     module.bias = info->dlpi_addr;
@@ -50,35 +76,73 @@ bool systemPath(const char *name) {
     return prefix(name, "/system/") || prefix(name, "/vendor/") || prefix(name, "/apex/");
 }
 bool oatPath(const char *name) {
-    const size_t length = std::strlen(name);
-    return (length >= 4 && !std::strcmp(name + length - 4, ".oat"))
-            || (length >= 5 && !std::strcmp(name + length - 5, ".odex"));
+    size_t length = std::strlen(name);
+    static const char kDeleted[] = " (deleted)";
+    if (hasSuffix(name, length, kDeleted)) length -= sizeof(kDeleted) - 1;
+    return hasSuffix(name, length, ".oat") || hasSuffix(name, length, ".odex");
 }
+bool ownAppDataDir(const char *name) {
+#if defined(NMMP_VM_PACKAGE_NAME)
+    const char *pkg = NMMP_VM_PACKAGE_NAME;
+    const size_t pkgLen = std::strlen(pkg);
+    if (!pkgLen) return false;
+    const char *rest = nullptr;
+    if (prefix(name, "/data/data/")) {
+        rest = name + 11;
+    } else if (prefix(name, "/data/user/")) {
+        const char *p = name + 11;
+        if (*p < '0' || *p > '9') return false;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (*p != '/') return false;
+        rest = p + 1;
+    } else {
+        return false;
+    }
+    return !std::strncmp(rest, pkg, pkgLen) && rest[pkgLen] == '/';
+#else
+    (void)name;
+    return false;
+#endif
+}
+const NmmpLoadedModule *findOuterModule(const NmmpLoadedModules *modules) {
+    if (!modules || !modules->complete || !modules->outerAnchor
+            || modules->count > NMMP_MAX_LOADED_MODULES
+            || (modules->count && !modules->modules)) return nullptr;
+    const NmmpLoadedModule *outer = nullptr;
+    for (size_t i = 0; i < modules->count; ++i) {
+        const auto &module = modules->modules[i];
+        if (module.count > 16) return nullptr;
+        if (contains(module, modules->outerAnchor)) outer = &module;
+    }
+    return outer;
 }
 
-void nmmpReadLoadedModules(NmmpLoadedModules *modules, uintptr_t outerAnchor) {
-    if (!modules) return;
-    modules->count = 0;
-    modules->outerAnchor = outerAnchor;
-    modules->complete = true;
-    dl_iterate_phdr(collect, modules);
-    if (!modules->count) modules->complete = false;
-}
-
-NmmpAddressInfo nmmpInspectAddress(const NmmpMapsSnapshot *maps,
-        const NmmpLoadedModules *modules, const NmmpImageSegment *privateSegments,
+NmmpAddressInfo inspectMapping(const NmmpMapsSnapshot *maps,
+        const NmmpMapEntry *mapping, const NmmpLoadedModules *modules,
+        const NmmpLoadedModule *outer, const NmmpImageSegment *privateSegments,
         size_t privateCount, uintptr_t address) {
     NmmpAddressInfo result = {NMMP_OWNER_UNKNOWN, 0, false, false, false};
-    const NmmpMapEntry *mapping = nmmpFindMapping(maps, address);
     if (!mapping) return result;
     result.permissions = mapping->permissions;
     const char *name = nmmpMappingName(maps, mapping);
     if (!name) return result;
     result.deleted = std::strstr(name, " (deleted)") != nullptr;
     result.memfd = prefix(name, "memfd:") || prefix(name, "/memfd:");
-    result.temporaryPath = prefix(name, "/data/local/tmp/") || prefix(name, "/sdcard/")
-            || prefix(name, "/storage/emulated/");
-    if (!modules || !modules->complete || modules->count > 256 || privateCount > NMMP_PRIVATE_MAX_SEGMENTS
+    static const volatile uint8_t kTmpDir[] = {
+            0x75,0x3e,0x3b,0x2e,0x3b,0x75,0x36,0x35,0x39,0x3b,0x36,0x75,0x2e,0x37,0x2a,0x75
+    };
+    static const volatile uint8_t kSdDir[] = {
+            0x75,0x29,0x3e,0x39,0x3b,0x28,0x3e,0x75
+    };
+    static const volatile uint8_t kStorageDir[] = {
+            0x75,0x29,0x2e,0x35,0x28,0x3b,0x3d,0x3f,0x75,0x3f,0x37,0x2f,0x36,0x3b,0x2e,0x3f,0x3e,0x75
+    };
+    result.temporaryPath = prefixXor(name, kTmpDir, sizeof(kTmpDir))
+            || prefixXor(name, kSdDir, sizeof(kSdDir))
+            || prefixXor(name, kStorageDir, sizeof(kStorageDir));
+    if (!modules || !modules->complete || modules->count > NMMP_MAX_LOADED_MODULES
+            || (modules->count && !modules->modules)
+            || privateCount > NMMP_PRIVATE_MAX_SEGMENTS
             || (privateCount && !privateSegments)) return result;
     for (size_t i = 0; i < privateCount; ++i) {
         const auto &segment = privateSegments[i];
@@ -87,7 +151,7 @@ NmmpAddressInfo nmmpInspectAddress(const NmmpMapsSnapshot *maps,
             return result;
         }
     }
-    const NmmpLoadedModule *owner = nullptr, *outer = nullptr;
+    const NmmpLoadedModule *owner = nullptr;
     for (size_t i = 0; i < modules->count; ++i) {
         const auto &module = modules->modules[i];
         if (module.count > 16) return result;
@@ -95,16 +159,27 @@ NmmpAddressInfo nmmpInspectAddress(const NmmpMapsSnapshot *maps,
             if (owner) return result; // Conflicting module observations.
             owner = &module;
         }
-        if (modules->outerAnchor && contains(module, modules->outerAnchor)) outer = &module;
     }
     if (owner) {
         // A module can unload between linker enumeration and maps capture.
         // A name disagreement is unknown, never a confident source label.
+        // Background dexopt on Android 8.x can replace a live .oat/.odex file
+        // leaving " (deleted)" in maps while dl_iterate_phdr keeps the path.
+        size_t nameLen = std::strlen(name);
+        static const char kDeleted[] = " (deleted)";
+        if (result.deleted && hasSuffix(name, nameLen, kDeleted)) {
+            nameLen -= sizeof(kDeleted) - 1;
+        }
         const char *apkSeparator = std::strstr(owner->name, "!/");
-        const bool same = !std::strcmp(owner->name, name)
-                || (apkSeparator && std::strlen(name) == static_cast<size_t>(apkSeparator - owner->name)
+        const bool same = (std::strlen(owner->name) == nameLen
+                    && !std::memcmp(owner->name, name, nameLen))
+                || (apkSeparator && nameLen == static_cast<size_t>(apkSeparator - owner->name)
                     && !std::memcmp(owner->name, name, apkSeparator - owner->name));
-        if (!same || result.deleted) return result;
+        if (!same) return result;
+        if (result.deleted) {
+            if (oatPath(owner->name)) { result.owner = NMMP_OWNER_OAT; return result; }
+            return result;
+        }
         if (owner == outer) { result.owner = NMMP_OWNER_OUTER; return result; }
         // ART can expose an OAT/ODEX image through dl_iterate_phdr as well as
         // maps. Preserve its diagnostic type in either observation path.
@@ -119,14 +194,21 @@ NmmpAddressInfo nmmpInspectAddress(const NmmpMapsSnapshot *maps,
         } else if (outer && prefix(outer->name, "/data/app/")) {
             const char *end = std::strchr(outer->name + 10, '/');
             if (end && !std::strncmp(owner->name, outer->name, end - outer->name + 1)) result.owner = NMMP_OWNER_APP;
+            else if (ownAppDataDir(owner->name)) result.owner = NMMP_OWNER_APP;
             else result.owner = NMMP_OWNER_OTHER;
-        } else result.owner = NMMP_OWNER_OTHER;
+        } else if (ownAppDataDir(owner->name)) {
+            result.owner = NMMP_OWNER_APP;
+        } else {
+            result.owner = NMMP_OWNER_OTHER;
+        }
         return result;
     }
     // ART/JIT labels are diagnostic names; they do not confer trust on code.
     if (!std::strcmp(name, "/system/bin/linker64") || !std::strcmp(name, "/system/bin/linker")) result.owner = NMMP_OWNER_LINKER;
-    else if (!std::strcmp(name, "[anon:dalvik-jit-code-cache]")
-            || !std::strcmp(name, "/memfd:jit-cache (deleted)")) result.owner = NMMP_OWNER_JIT;
+    else if (prefix(name, "[anon:dalvik-jit-code-cache]")
+            || !std::strcmp(name, "/memfd:jit-cache (deleted)")
+            || prefix(name, "/memfd:jit-zygote-cache")
+            || prefix(name, "memfd:jit-cache")) result.owner = NMMP_OWNER_JIT;
     else {
         if (oatPath(name)) result.owner = NMMP_OWNER_OAT;
         else if (!*name || result.memfd || prefix(name, "[anon:")) result.owner = NMMP_OWNER_ANONYMOUS;
@@ -134,34 +216,74 @@ NmmpAddressInfo nmmpInspectAddress(const NmmpMapsSnapshot *maps,
     }
     return result;
 }
+}
 
-NmmpCheckStatus nmmpCheckModuleOrigins(const NmmpMapsSnapshot *maps) {
+void nmmpReadLoadedModules(NmmpLoadedModules *modules, uintptr_t outerAnchor) {
+    if (!modules) return;
+    modules->count = 0;
+    modules->outerAnchor = outerAnchor;
+    modules->complete = true;
+    dl_iterate_phdr(collect, modules);
+    if (!modules->count) modules->complete = false;
+}
+
+void nmmpFreeLoadedModules(NmmpLoadedModules *modules) {
+    if (!modules) return;
+    std::free(modules->modules);
+    modules->modules = nullptr;
+    modules->count = 0;
+    modules->capacity = 0;
+    modules->outerAnchor = 0;
+    modules->complete = false;
+}
+
+NmmpAddressInfo nmmpInspectAddress(const NmmpMapsSnapshot *maps,
+        const NmmpLoadedModules *modules, const NmmpImageSegment *privateSegments,
+        size_t privateCount, uintptr_t address) {
+    const NmmpMapEntry *mapping = nmmpFindMapping(maps, address);
+    const NmmpLoadedModule *outer = findOuterModule(modules);
+    return inspectMapping(maps, mapping, modules, outer, privateSegments, privateCount, address);
+}
+
+NmmpCheckStatus nmmpCheckModuleOriginsWithModules(const NmmpMapsSnapshot *maps,
+        const NmmpLoadedModules *modules) {
     if (!maps || maps->status != NMMP_MAPS_COMPLETE) return NMMP_CHECK_UNKNOWN;
-    auto *modules = static_cast<NmmpLoadedModules *>(std::malloc(sizeof(NmmpLoadedModules)));
-    if (!modules) return NMMP_CHECK_UNKNOWN;
-    uintptr_t anchor = 0;
+    NmmpLoadedModules localModules = {};
+    const NmmpLoadedModules *active = modules;
     const NmmpImageSegment *segments = nullptr;
     size_t count = 0;
 #if defined(NMMP_PRIVATE_LINKER)
-    anchor = reinterpret_cast<uintptr_t>(nmmp_private_failure_state);
     segments = nmmp_private_segments;
     count = nmmp_private_segment_count;
 #endif
-    nmmpReadLoadedModules(modules, anchor);
-    NmmpCheckStatus status = modules->complete ? NMMP_CHECK_PASS : NMMP_CHECK_UNKNOWN;
-    if (modules->complete) for (size_t i = 0; i < maps->count; ++i) {
+    if (!active) {
+        uintptr_t anchor = 0;
+#if defined(NMMP_PRIVATE_LINKER)
+        anchor = reinterpret_cast<uintptr_t>(nmmp_private_failure_state);
+#endif
+        nmmpReadLoadedModules(&localModules, anchor);
+        active = &localModules;
+    }
+    NmmpCheckStatus status = active->complete ? NMMP_CHECK_PASS : NMMP_CHECK_UNKNOWN;
+    const NmmpLoadedModule *outer = active->complete ? findOuterModule(active) : nullptr;
+    if (active->complete) for (size_t i = 0; i < maps->count; ++i) {
         const auto &entry = maps->entries[i];
         if (!(entry.permissions & NMMP_MAP_EXEC)) continue;
-        const auto source = nmmpInspectAddress(maps, modules, segments, count, entry.start);
+        const auto source = inspectMapping(maps, &entry, active, outer, segments, count, entry.start);
         if (source.owner == NMMP_OWNER_UNKNOWN && status == NMMP_CHECK_PASS) status = NMMP_CHECK_UNKNOWN;
         if (source.temporaryPath) { status = NMMP_CHECK_SIGNAL; break; }
         const char *name = nmmpMappingName(maps, &entry);
         if (source.owner == NMMP_OWNER_OTHER && name
-                && (prefix(name, "/data/user/") || prefix(name, "/data/data/"))) {
+                && (prefix(name, "/data/user/") || prefix(name, "/data/data/"))
+                && !(!source.deleted && ownAppDataDir(name))) {
             status = NMMP_CHECK_SIGNAL;
             break;
         }
     }
-    std::free(modules);
+    if (!modules) nmmpFreeLoadedModules(&localModules);
     return status;
+}
+
+NmmpCheckStatus nmmpCheckModuleOrigins(const NmmpMapsSnapshot *maps) {
+    return nmmpCheckModuleOriginsWithModules(maps, nullptr);
 }

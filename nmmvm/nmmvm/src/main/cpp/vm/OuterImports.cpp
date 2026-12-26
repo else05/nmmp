@@ -1,4 +1,5 @@
 #include "OuterIntegrity.h"
+#include "Arm64Syscall.h"
 #include <elf.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -144,6 +145,55 @@ struct Elf {
         return false;
     }
 };
+
+// Validates PT_LOAD / PT_DYNAMIC (no TEXTREL) and extracts executable ranges
+// without computing unnecessary SHA-256 digests over libc.so.
+bool buildExecutableRanges(const Elf &elf, const NmmpLoadedModule *module,
+        NmmpImageSegment *segments, size_t *count) {
+    if (!count) return false;
+    *count = 0;
+    if (!module || !module->count || module->count > 16 || !segments) return false;
+    size_t loads = 0, executable = 0;
+    for (size_t i = 0; i < elf.header.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        const uint64_t offset = elf.header.e_phoff + i * sizeof(ph);
+        if (!elf.range(offset, sizeof(ph))) return false;
+        std::memcpy(&ph, elf.bytes + offset, sizeof(ph));
+        if (ph.p_type == PT_DYNAMIC) {
+            if (!elf.range(ph.p_offset, ph.p_filesz) || ph.p_filesz % sizeof(Elf64_Dyn)) return false;
+            bool ended = false;
+            for (size_t j = 0; j < ph.p_filesz; j += sizeof(Elf64_Dyn)) {
+                Elf64_Dyn entry;
+                std::memcpy(&entry, elf.bytes + ph.p_offset + j, sizeof(entry));
+                if (entry.d_tag == DT_NULL) { ended = true; break; }
+                if (entry.d_tag == DT_TEXTREL || (entry.d_tag == DT_FLAGS && (entry.d_un.d_val & DF_TEXTREL))) return false;
+            }
+            if (!ended) return false;
+        }
+        if (ph.p_type != PT_LOAD || !ph.p_memsz) continue;
+        if (loads == module->count || ph.p_filesz > ph.p_memsz || (ph.p_flags & ~7u)
+                || !elf.range(ph.p_offset, ph.p_filesz) || ph.p_vaddr > UINTPTR_MAX - module->bias
+                || ph.p_memsz > UINTPTR_MAX - (module->bias + ph.p_vaddr)
+                || (ph.p_align > 1 && ((ph.p_align & (ph.p_align - 1))
+                    || ph.p_offset % ph.p_align != ph.p_vaddr % ph.p_align))) return false;
+        const uintptr_t start = module->bias + ph.p_vaddr;
+        if (module->loads[loads].start != start || module->loads[loads].end != start + ph.p_memsz) return false;
+        for (size_t previous = 0; previous < loads; ++previous)
+            if (start < module->loads[previous].end && module->loads[previous].start < start + ph.p_memsz) return false;
+        ++loads;
+        if (!(ph.p_flags & PF_X)) continue;
+        if ((ph.p_flags & PF_W) || !(ph.p_flags & PF_R) || !ph.p_filesz
+                || executable == NMMP_PRIVATE_MAX_SEGMENTS) return false;
+        segments[executable++] = {
+            start, static_cast<size_t>(ph.p_filesz), static_cast<size_t>(ph.p_memsz),
+            ph.p_flags, 0, {0}
+        };
+    }
+    if (loads != module->count || !executable) return false;
+    *count = executable;
+    return true;
+}
+
 const char *const names[] = {"open", "open64", "openat", "openat64", "mmap", "mprotect"};
 bool resolve(const Elf &libc, const char *name, const NmmpLoadedModule &module,
         const NmmpImageSegment *segments, size_t count, uintptr_t &address) {
@@ -172,10 +222,11 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
     *count = 0;
     if (!outer || !libcModule || !slots) return false;
     Elf source, provider;
-    NmmpImageSegment executable[NMMP_PRIVATE_MAX_SEGMENTS]; size_t executableCount = 0;
+    NmmpImageSegment outerRanges[NMMP_PRIVATE_MAX_SEGMENTS]; size_t outerRangeCount = 0;
+    NmmpImageSegment libcExecutable[NMMP_PRIVATE_MAX_SEGMENTS]; size_t libcExecutableCount = 0;
     if (!source.init(image, size, true) || !provider.init(libcImage, libcSize, false)
-            || !nmmpBuildOuterCodeBaseline(image, size, outer, executable, &executableCount)
-            || !nmmpBuildOuterCodeBaseline(libcImage, libcSize, libcModule, executable, &executableCount)) return false;
+            || !buildExecutableRanges(source, outer, outerRanges, &outerRangeCount)
+            || !buildExecutableRanges(provider, libcModule, libcExecutable, &libcExecutableCount)) return false;
     size_t used = 0;
     for (unsigned table = 0; table < 2; ++table) {
         const uint64_t address = table ? source.plt : source.rela;
@@ -223,7 +274,7 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
             if (!writable || (slot & 7) || slot > UINTPTR_MAX - sizeof(uintptr_t)) return false;
             for (size_t j = 0; j < used; ++j) if (slots[j].address == slot) return false;
             uintptr_t expected;
-            if (!resolve(provider, name, *libcModule, executable, executableCount, expected)) return false;
+            if (!resolve(provider, name, *libcModule, libcExecutable, libcExecutableCount, expected)) return false;
             slots[used++] = {slot, expected, id, 0};
         }
     }
@@ -236,6 +287,26 @@ bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t 
     *image = nullptr; *size = 0;
     if (!module || (std::strcmp(module->name, "/system/lib64/libc.so")
             && std::strcmp(module->name, "/apex/com.android.runtime/lib64/bionic/libc.so"))) return false;
+#if defined(__aarch64__)
+    const long fdLong = nmmpRawOpenAt(AT_FDCWD, module->name, O_RDONLY | O_CLOEXEC, 0);
+    if (fdLong < 0) return false;
+    const int fd = static_cast<int>(fdLong);
+    struct stat before = {}, after = {};
+    bool valid = nmmpRawFstat(fd, &before) == 0 && S_ISREG(before.st_mode) && before.st_size > 0
+            && before.st_size <= NMMP_PRIVATE_MAX_IMAGE_BYTES;
+    uint8_t *bytes = valid ? static_cast<uint8_t *>(std::malloc(static_cast<size_t>(before.st_size))) : nullptr;
+    if (!bytes) valid = false;
+    size_t done = 0; unsigned interruptions = 0;
+    while (valid && done < static_cast<size_t>(before.st_size)) {
+        long n = nmmpRawPread64(fd, bytes + done, static_cast<size_t>(before.st_size) - done, done);
+        if (n == -EINTR && ++interruptions < 64) continue;
+        if (n <= 0) { valid = false; break; }
+        done += static_cast<size_t>(n);
+    }
+    valid = valid && nmmpRawFstat(fd, &after) == 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino
+            && before.st_size == after.st_size && before.st_mtime == after.st_mtime && before.st_ctime == after.st_ctime;
+    nmmpRawClose(fd);
+#else
     int fd = open(module->name, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat before, after;
@@ -253,6 +324,7 @@ bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t 
     valid = valid && !fstat(fd, &after) && before.st_dev == after.st_dev && before.st_ino == after.st_ino
             && before.st_size == after.st_size && before.st_mtime == after.st_mtime && before.st_ctime == after.st_ctime;
     close(fd);
+#endif
     if (!valid) { std::free(bytes); return false; }
     *image = bytes; *size = done;
     return true;

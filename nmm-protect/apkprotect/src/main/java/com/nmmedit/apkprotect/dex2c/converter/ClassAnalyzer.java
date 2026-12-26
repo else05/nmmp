@@ -21,6 +21,7 @@ import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -43,7 +44,9 @@ public class ClassAnalyzer {
     }
 
     public void loadDexFile(@Nonnull File dexFile) throws IOException {
-        loadDexFile(DexBackedDexFile.fromInputStream(null, new BufferedInputStream(new FileInputStream(dexFile))));
+        try (InputStream input = new BufferedInputStream(new FileInputStream(dexFile))) {
+            loadDexFile(DexBackedDexFile.fromInputStream(null, input));
+        }
     }
 
     public void loadDexFile(@Nonnull DexBackedDexFile dexFile) {
@@ -88,18 +91,7 @@ public class ClassAnalyzer {
 
     //判断class是否实现某个接口
     private boolean matchInterface(ClassDef classDef, String interfaceType) {
-        if (classDef == null) {
-            return false;
-        }
-        for (String defInterface : classDef.getInterfaces()) {
-            if (defInterface.equals(interfaceType)) {
-                return true;
-            }
-            //再查找接口
-            final ClassDef ifClass = allClasses.get(defInterface);
-            return matchInterface(ifClass, interfaceType);
-        }
-        return false;
+        return hasInterface(classDef, interfaceType, new HashSet<String>());
     }
 
     //处理接口中静态域无法通过子类获得值问题
@@ -112,7 +104,7 @@ public class ClassAnalyzer {
         final String fieldName = reference.getName();
         final String fieldType = reference.getType();
 
-        final ClassDef newClassDef = findFieldDefiningClass(classDef, fieldName, fieldType);
+        final ClassDef newClassDef = findFieldDefiningClass(classDef, fieldName, fieldType, new HashSet<String>());
         if (newClassDef != null) {
             return new ImmutableFieldReference(newClassDef.getType(), fieldName, fieldType);
         }
@@ -121,8 +113,11 @@ public class ClassAnalyzer {
         return null;
     }
 
-    private ClassDef findFieldDefiningClass(ClassDef classDef, String fieldName, String fieldType) {
-        if (classDef == null) {
+    private ClassDef findFieldDefiningClass(ClassDef classDef,
+                                            String fieldName,
+                                            String fieldType,
+                                            Set<String> visited) {
+        if (classDef == null || !visited.add(classDef.getType())) {
             return null;
         }
         //查找当前类的静态域，如果名称和类型匹配，则返回对应的classDef
@@ -131,12 +126,18 @@ public class ClassAnalyzer {
                 return classDef;
             }
         }
-        //查找接口对应的classDef
+        //先查找直接及继承接口（遵循 JVM/DEX 字段解析顺序）
         for (String defInterface : classDef.getInterfaces()) {
-            final ClassDef definingClass = findFieldDefiningClass(allClasses.get(defInterface), fieldName, fieldType);
+            final ClassDef definingClass = findFieldDefiningClass(
+                    allClasses.get(defInterface), fieldName, fieldType, visited);
             if (definingClass != null) {
                 return definingClass;
             }
+        }
+        //再查找父类静态域
+        final String superclass = classDef.getSuperclass();
+        if (superclass != null) {
+            return findFieldDefiningClass(allClasses.get(superclass), fieldName, fieldType, visited);
         }
         return null;
     }

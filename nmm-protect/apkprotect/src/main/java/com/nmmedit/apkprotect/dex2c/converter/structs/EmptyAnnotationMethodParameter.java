@@ -9,21 +9,29 @@ import java.util.Collections;
 import java.util.Set;
 
 public class EmptyAnnotationMethodParameter extends BaseMethodParameter {
-    //不用记录参数名称
+    // Native methods have no debug_info_item/code_item, so drop debug parameter names
+    // while optionally preserving runtime parameter annotations.
     @Nullable
     private final String name = null;
     @Nonnull
     private final String type;
+    @Nonnull
+    private final Set<? extends Annotation> annotations;
 
     public EmptyAnnotationMethodParameter(@Nonnull String type) {
+        this(type, Collections.emptySet());
+    }
+
+    public EmptyAnnotationMethodParameter(@Nonnull String type,
+                                          @Nonnull Set<? extends Annotation> annotations) {
         this.type = type;
+        this.annotations = annotations;
     }
 
     @Nonnull
     @Override
     public Set<? extends Annotation> getAnnotations() {
-        //参数annotation总是为空
-        return Collections.emptySet();
+        return annotations;
     }
 
     @Nullable

@@ -9,6 +9,17 @@ namespace {
 
 #if defined(__aarch64__)
 
+static long rawSyscall0(long number) {
+    register long x0 __asm__("x0");
+    register long x8 __asm__("x8") = number;
+    __asm__ volatile(
+            "svc #0"
+            : "=r"(x0)
+            : "r"(x8)
+            : "memory", "cc");
+    return x0;
+}
+
 static long rawSyscall1(long number, long argument0) {
     register long x0 __asm__("x0") = argument0;
     register long x8 __asm__("x8") = number;
@@ -131,6 +142,17 @@ long nmmpRawRead(int fd, void *buffer, size_t size) {
 #endif
 }
 
+long nmmpRawWrite(int fd, const void *buffer, size_t size) {
+#if defined(__aarch64__)
+    return rawSyscall3(__NR_write, fd, reinterpret_cast<long>(buffer), size);
+#else
+    (void) fd;
+    (void) buffer;
+    (void) size;
+    return -ENOSYS;
+#endif
+}
+
 long nmmpRawPread64(int fd, void *buffer, size_t size, uint64_t offset) {
 #if defined(__aarch64__)
     return rawSyscall4(__NR_pread64,
@@ -157,6 +179,45 @@ long nmmpRawFstat(int fd, struct stat *status) {
 #endif
 }
 
+long nmmpRawMkdirAt(int dirFd, const char *path, unsigned int mode) {
+#if defined(__aarch64__)
+    return rawSyscall3(__NR_mkdirat, dirFd, reinterpret_cast<long>(path), mode);
+#else
+    (void) dirFd;
+    (void) path;
+    (void) mode;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawFsync(int fd) {
+#if defined(__aarch64__)
+    return rawSyscall1(__NR_fsync, fd);
+#else
+    (void) fd;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawGetdents64(int fd, void *dirp, size_t count) {
+#if defined(__aarch64__)
+    return rawSyscall3(__NR_getdents64, fd, reinterpret_cast<long>(dirp), count);
+#else
+    (void) fd;
+    (void) dirp;
+    (void) count;
+    return -ENOSYS;
+#endif
+}
+
+long nmmpRawGetpid(void) {
+#if defined(__aarch64__)
+    return rawSyscall0(__NR_getpid);
+#else
+    return -ENOSYS;
+#endif
+}
+
 long nmmpRawClose(int fd) {
 #if defined(__aarch64__)
     return rawSyscall1(__NR_close, fd);
@@ -171,8 +232,18 @@ bool nmmpFindMappedBaseApk(const char *packageName, char *path, size_t pathSize)
         return false;
     }
 
+    // Encoded procfs maps path (XOR 0x5a).
+    static const volatile uint8_t kMapsPath[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x29,0x3f,0x36,0x3c,0x75,0x37,0x3b,0x2a,0x29
+    };
+    char mapsPath[sizeof(kMapsPath) + 1];
+    for (size_t i = 0; i < sizeof(kMapsPath); ++i) {
+        mapsPath[i] = static_cast<char>(kMapsPath[i] ^ 0x5a);
+    }
+    mapsPath[sizeof(kMapsPath)] = '\0';
     const long descriptor = nmmpRawOpenAt(
-            AT_FDCWD, "/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+            AT_FDCWD, mapsPath, O_RDONLY | O_CLOEXEC, 0);
+    std::memset(mapsPath, 0, sizeof(mapsPath));
     if (descriptor < 0) return false;
 
     char readBuffer[2048];

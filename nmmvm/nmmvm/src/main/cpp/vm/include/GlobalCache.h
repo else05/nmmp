@@ -25,6 +25,17 @@ typedef struct {
     jclass exClassCastException;
     jclass exClassNotFoundException;
     jclass exRuntimeException;
+    jclass clsObject;
+    jclass clsString;
+    jmethodID stringInternMethod;
+    jclass arrBooleanClass;
+    jclass arrByteClass;
+    jclass arrCharClass;
+    jclass arrShortClass;
+    jclass arrIntClass;
+    jclass arrFloatClass;
+    jclass arrLongClass;
+    jclass arrDoubleClass;
 } vmGlobals;
 
 //需要在加载库时初始化对应的异常类

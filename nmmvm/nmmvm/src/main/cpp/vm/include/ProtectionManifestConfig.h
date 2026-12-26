@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #define NMMP_PROTECTION_MANIFEST_VERSION 1
+#define NMMP_PROTECTION_POLICY_FLAGS 0u
 static const uint8_t NMMP_PROTECTION_MANIFEST_ID[16] = {0};
 
 #endif

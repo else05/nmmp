@@ -15,6 +15,12 @@ bool nmmpProtectionMarkerBuildPathsForTest(const char *root,
                                            size_t fallbackCapacity);
 bool nmmpProtectionMarkerPresentForTest(const char *root, const char *packageName);
 bool nmmpProtectionMarkerPersistForTest(const char *root, const char *packageName);
+bool nmmpProtectionMarkerPresentWithInternalForTest(const char *root,
+                                                    const char *internalRoot,
+                                                    const char *packageName);
+bool nmmpProtectionMarkerPersistWithInternalForTest(const char *root,
+                                                    const char *internalRoot,
+                                                    const char *packageName);
 #endif
 
 #endif

@@ -97,6 +97,41 @@ private:
     size_t offset_;
 };
 
+static bool resolveZip64CentralDirectoryOffset(int fd,
+                                               uint64_t eocdOffset,
+                                               uint64_t *centralDirectoryOffset) {
+    if (eocdOffset < 20) return false;
+    uint8_t locator[20];
+    if (!preadFully(fd, locator, sizeof(locator), eocdOffset - 20)
+        || readUint32(locator) != UINT32_C(0x07064b50)
+        || readUint32(locator + 4) != 0
+        || readUint32(locator + 16) != 1) {
+        return false;
+    }
+    const uint64_t z64Offset = readUint64(locator + 8);
+    if (z64Offset > eocdOffset - 20 || eocdOffset - 20 - z64Offset < 56) return false;
+    uint8_t z64[56];
+    if (!preadFully(fd, z64, sizeof(z64), z64Offset)
+        || readUint32(z64) != UINT32_C(0x06064b50)) {
+        return false;
+    }
+    const uint64_t recordSize = readUint64(z64 + 4);
+    if (recordSize < 44 || recordSize > eocdOffset - 20 - z64Offset - 12) return false;
+    if (readUint32(z64 + 16) != 0 || readUint32(z64 + 20) != 0) return false;
+    const uint64_t diskEntries = readUint64(z64 + 24);
+    const uint64_t totalEntries = readUint64(z64 + 32);
+    const uint64_t cdSize = readUint64(z64 + 40);
+    const uint64_t cdOffset = readUint64(z64 + 48);
+    if (diskEntries != totalEntries
+        || totalEntries == 0
+        || cdOffset > z64Offset
+        || cdSize != z64Offset - cdOffset) {
+        return false;
+    }
+    *centralDirectoryOffset = cdOffset;
+    return true;
+}
+
 static bool findCentralDirectoryOffset(int fd,
                                        uint64_t fileSize,
                                        uint64_t *centralDirectoryOffset) {
@@ -123,12 +158,18 @@ static bool findCentralDirectoryOffset(int fd,
                 const uint32_t directorySize = readUint32(tail + position + 12);
                 const uint32_t directoryOffset = readUint32(tail + position + 16);
                 const uint64_t absoluteEocdOffset = fileSize - tailSize + position;
-                if (diskNumber == 0
+                const bool zip64 = totalEntries == UINT16_MAX
+                                   || directorySize == UINT32_MAX
+                                   || directoryOffset == UINT32_MAX;
+                if (zip64) {
+                    uint64_t z64CdOffset = 0;
+                    if (resolveZip64CentralDirectoryOffset(fd, absoluteEocdOffset, &z64CdOffset)) {
+                        candidateOffset = z64CdOffset;
+                        ++candidateCount;
+                    }
+                } else if (diskNumber == 0
                     && centralDirectoryDisk == 0
                     && diskEntries == totalEntries
-                    && totalEntries != UINT16_MAX
-                    && directorySize != UINT32_MAX
-                    && directoryOffset != UINT32_MAX
                     && static_cast<uint64_t>(directoryOffset) + directorySize
                        == absoluteEocdOffset) {
                     candidateOffset = directoryOffset;

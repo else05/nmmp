@@ -301,6 +301,7 @@ public class CmakeUtils {
                 + "#define NMMP_PROTECTION_MANIFEST_CONFIG_H\n\n"
                 + "#include <stdint.h>\n\n"
                 + "#define NMMP_PROTECTION_MANIFEST_VERSION " + ProtectionManifest.VERSION + "\n"
+                + "#define NMMP_PROTECTION_POLICY_FLAGS " + String.format(Locale.ROOT, "0x%xu", manifest.getPolicyFlags()) + "\n"
                 + "static const uint8_t NMMP_PROTECTION_MANIFEST_ID[16] = {"
                 + formatByteArray(manifest.getId()) + "};\n\n#endif\n";
         try (Writer writer = new OutputStreamWriter(

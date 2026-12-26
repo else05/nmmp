@@ -54,8 +54,12 @@ int main(int argc, char **argv) {
     for (const char *name : {"signed-valid.apk", "signed-aligned.apk", "signed-changed.apk", "signed-invalid.apk", "signed-compressed.apk", "stored.apk"}) {
         int fd = open((root + "/" + name).c_str(), O_RDONLY);
         check(fd >= 0 && lseek(fd, 5, SEEK_SET) == 5);
-        check(nmmpVerifySignedArtifactApk(fd, key.data(), key.size(), 17, package, sizeof(package) - 1)
-                == (std::string(name) == "signed-valid.apk" || std::string(name) == "signed-aligned.apk"));
+        const bool expectedOk = (std::string(name) == "signed-valid.apk" || std::string(name) == "signed-aligned.apk");
+        uint64_t proof = 0;
+        const uint64_t expectedProof = nmmpArtifactBindingProofExpected(key.data(), key.size(), 17, package, sizeof(package) - 1);
+        check(nmmpVerifySignedArtifactApkWithProof(fd, key.data(), key.size(), 17, package, sizeof(package) - 1, &proof) == expectedOk);
+        check(expectedOk ? (proof == expectedProof) : (proof != expectedProof));
+        check(nmmpVerifySignedArtifactApk(fd, key.data(), key.size(), 17, package, sizeof(package) - 1) == expectedOk);
         check(!nmmpVerifySignedArtifactApk(fd, key.data(), key.size(), 18, package, sizeof(package) - 1));
         check(lseek(fd, 0, SEEK_CUR) == 5);
         close(fd);

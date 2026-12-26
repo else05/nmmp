@@ -30,14 +30,18 @@ extern "C" void nmmpObserveDecodedState(const VmDecodedState *, unsigned phase, 
 extern "C" void nmmpObserveDecodedWord(const uint16_t *);
 #endif
 
+#if defined(NMMP_TEST_DECODE_WIPE)
 static inline uint16_t nmmpTakeDecodedWord(uint16_t *word) {
     // The necessary return-value copy is not a promise to erase CPU/spill copies.
     const uint16_t result = *word;
     nmmpWipeDecoded(word, sizeof(*word));
-#if defined(NMMP_TEST_DECODE_WIPE)
     nmmpObserveDecodedWord(word);
-#endif
     return result;
 }
+#else
+static inline uint16_t nmmpTakeDecodedWordValue(uint16_t word) {
+    return word;
+}
+#endif
 
 #endif

@@ -139,6 +139,10 @@ public class ApplicationInitClassDef extends BaseTypeReference implements ClassD
         private final Method method;
 
         AttachBaseContextMethod(Method method) {
+            if (method != null && AccessFlags.NATIVE.isSet(method.getAccessFlags())) {
+                throw new IllegalStateException(
+                        "Application.attachBaseContext must not be converted to native: " + type);
+            }
             this.method = method;
         }
 
@@ -174,7 +178,7 @@ public class ApplicationInitClassDef extends BaseTypeReference implements ClassD
 
         @Override
         public int getAccessFlags() {
-            return method == null ? AccessFlags.PROTECTED.getValue() : method.getAccessFlags();
+            return method == null ? AccessFlags.PUBLIC.getValue() : method.getAccessFlags();
         }
 
         @Nonnull

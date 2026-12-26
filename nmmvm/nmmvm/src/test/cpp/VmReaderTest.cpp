@@ -33,6 +33,40 @@ int main() {
             CHECK(cached.operand(0, 1) == (vectorPlain[2] | (uint16_t(vectorPlain[3]) << 8)));
         }
         CHECK(cached.cacheMisses() == 2); // FETCH and OPERAND retain independent cache lines.
+
+        // Loop spanning a 64-byte boundary must stay resident in the 16-slot (128B) cache.
+        VmReader loopReader(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries),
+                            vectorBoundaries, vectorSeed);
+        int firstPc = -1, secondPc = -1;
+        for (int pc = 0; pc < 80; ++pc) {
+            unsigned domain = (vectorBoundaries[pc / 2] >> ((pc & 1) * 4)) & 15;
+            if (domain == NMMP_READER_FETCH) {
+                if (firstPc < 0 && pc * 2 < 64) firstPc = pc;
+                if (secondPc < 0 && pc * 2 >= 64 && pc * 2 < 128) secondPc = pc;
+            }
+        }
+        CHECK(firstPc >= 0 && secondPc >= 0);
+        for (unsigned pass = 0; pass < 64; ++pass) {
+            uint16_t w1 = 0, w2 = 0;
+            CHECK(loopReader.fetchAt(firstPc, &w1));
+            CHECK(loopReader.fetchAt(secondPc, &w2));
+            CHECK(w1 == (vectorPlain[firstPc * 2] | (uint16_t(vectorPlain[firstPc * 2 + 1]) << 8)));
+            CHECK(w2 == (vectorPlain[secondPc * 2] | (uint16_t(vectorPlain[secondPc * 2 + 1]) << 8)));
+        }
+        CHECK(loopReader.cacheMisses() == 2);
+
+        // Batch payloadBytes matches per-word payload16 reads.
+        int payloadStart = -1;
+        for (int pc = 0; pc < 78; ++pc) {
+            unsigned d0 = (vectorBoundaries[pc / 2] >> ((pc & 1) * 4)) & 15;
+            unsigned d1 = (vectorBoundaries[(pc + 1) / 2] >> (((pc + 1) & 1) * 4)) & 15;
+            if (d0 == NMMP_READER_PAYLOAD && d1 == NMMP_READER_PAYLOAD) { payloadStart = pc; break; }
+        }
+        CHECK(payloadStart >= 0);
+        uint8_t bulk[4] = {};
+        CHECK(loopReader.payloadBytes(uint64_t(payloadStart) * 2, bulk, sizeof(bulk)));
+        CHECK(bulk[0] == vectorPlain[payloadStart * 2] && bulk[1] == vectorPlain[payloadStart * 2 + 1]
+              && bulk[2] == vectorPlain[payloadStart * 2 + 2] && bulk[3] == vectorPlain[payloadStart * 2 + 3]);
     }
     const uint8_t bytes[] = {0x12,0xab,0xff,0xff,0x01,0x80,0x23,0x45};
     VmReader r(bytes, sizeof(bytes));

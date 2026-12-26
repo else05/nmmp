@@ -1,5 +1,6 @@
 #include "ProtectionMarker.h"
 
+#include "Arm64Syscall.h"
 #include "Sha256.h"
 #include "VmCodecConfig.h"
 
@@ -31,6 +32,10 @@ static const uint8_t kMask = UINT8_C(0xa5);
 static const volatile uint8_t kStorageRoot[] = {
         0x8a, 0xd6, 0xc1, 0xc6, 0xc4, 0xd7, 0xc1
 };
+// Encoded internal app-private storage root.
+static const volatile uint8_t kInternalStorageRoot[] = {
+        0x8a, 0xc1, 0xc4, 0xd1, 0xc4, 0x8a, 0xd0, 0xd6, 0xc0, 0xd7, 0x8a, 0x95
+};
 static const volatile uint8_t kAndroidSegment[] = {
         0xe4, 0xcb, 0xc1, 0xd7, 0xca, 0xcc, 0xc1
 };
@@ -48,6 +53,8 @@ static const volatile uint8_t kDerivationDomain[] = {
 struct MarkerPaths {
     char primary[kPathCapacity];
     char fallback[kPathCapacity];
+    char internal[kPathCapacity];
+    size_t internalEnsureRootLength;
 };
 
 class PathBuilder {
@@ -134,7 +141,8 @@ static bool appendDerivedLeaf(PathBuilder *path, const uint8_t digest[32]) {
             && path->append('/') && path->append('.') && path->appendHex(digest + 8, 16);
 }
 
-static bool buildPaths(const char *root, const char *packageName, MarkerPaths *paths) {
+static bool buildPaths(const char *root, const char *internalRoot,
+                       const char *packageName, MarkerPaths *paths) {
     size_t rootLength;
     size_t packageLength;
     if (!paths || !validInputs(root, packageName, &rootLength, &packageLength)) return false;
@@ -144,49 +152,98 @@ static bool buildPaths(const char *root, const char *packageName, MarkerPaths *p
 
     PathBuilder primary(paths->primary, sizeof(paths->primary));
     PathBuilder fallback(paths->fallback, sizeof(paths->fallback));
-    const bool ok = primary.append(root, rootLength) && appendDerivedLeaf(&primary, digest)
+    bool ok = primary.append(root, rootLength) && appendDerivedLeaf(&primary, digest)
             && fallback.append(root, rootLength) && fallback.append('/')
             && fallback.appendDecoded(kAndroidSegment, sizeof(kAndroidSegment))
             && fallback.append('/') && fallback.appendDecoded(kDataSegment, sizeof(kDataSegment))
             && fallback.append('/') && fallback.append(packageName, packageLength)
             && fallback.append('/') && fallback.appendDecoded(kFilesSegment, sizeof(kFilesSegment))
             && appendDerivedLeaf(&fallback, digest);
+    paths->internal[0] = '\0';
+    paths->internalEnsureRootLength = 0;
+    if (ok && internalRoot && internalRoot[0]) {
+        const size_t internalRootLen = normalizedRootLength(internalRoot);
+        if (!internalRootLen || internalRootLen >= kPathCapacity) {
+            ok = false;
+        } else {
+            PathBuilder internal(paths->internal, sizeof(paths->internal));
+            // Start mkdir traversal inside <internalRoot>/<packageName> so Android 8.x SELinux
+            // never rejects stat/mkdir attempts on parent system directories.
+            ok = internal.append(internalRoot, internalRootLen) && internal.append('/')
+                    && internal.append(packageName, packageLength);
+            paths->internalEnsureRootLength = internalRootLen + 1 + packageLength;
+            ok = ok && internal.append('/')
+                    && internal.appendDecoded(kFilesSegment, sizeof(kFilesSegment))
+                    && appendDerivedLeaf(&internal, digest);
+        }
+    }
     memset(digest, 0, sizeof(digest));
     return ok;
 }
 
 static bool buildProductionPaths(MarkerPaths *paths) {
     char root[sizeof(kStorageRoot) + 1];
+    char internalRoot[sizeof(kInternalStorageRoot) + 1];
     for (size_t i = 0; i < sizeof(kStorageRoot); ++i) {
         root[i] = static_cast<char>(kStorageRoot[i] ^ kMask);
     }
     root[sizeof(kStorageRoot)] = '\0';
-    const bool result = buildPaths(root, NMMP_VM_PACKAGE_NAME, paths);
+    for (size_t i = 0; i < sizeof(kInternalStorageRoot); ++i) {
+        internalRoot[i] = static_cast<char>(kInternalStorageRoot[i] ^ kMask);
+    }
+    internalRoot[sizeof(kInternalStorageRoot)] = '\0';
+    const bool result = buildPaths(root, internalRoot, NMMP_VM_PACKAGE_NAME, paths);
     memset(root, 0, sizeof(root));
+    memset(internalRoot, 0, sizeof(internalRoot));
     return result;
 }
 
 static bool regularFile(const char *path) {
+    if (!path || !path[0]) return false;
+#if defined(__aarch64__)
+    const long fdLong = nmmpRawOpenAt(AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
+    if (fdLong < 0) return false;
+    struct stat status = {};
+    const bool result = nmmpRawFstat(static_cast<int>(fdLong), &status) == 0 && S_ISREG(status.st_mode);
+    nmmpRawClose(static_cast<int>(fdLong));
+    return result;
+#else
     const int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (descriptor < 0) return false;
     struct stat status = {};
     const bool result = fstat(descriptor, &status) == 0 && S_ISREG(status.st_mode);
     close(descriptor);
     return result;
+#endif
 }
 
 static bool directory(const char *path) {
+#if defined(__aarch64__)
+    const long fdLong = nmmpRawOpenAt(AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW, 0);
+    if (fdLong < 0) return false;
+    struct stat status = {};
+    const bool result = nmmpRawFstat(static_cast<int>(fdLong), &status) == 0 && S_ISDIR(status.st_mode);
+    nmmpRawClose(static_cast<int>(fdLong));
+    return result;
+#else
     const int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
     if (descriptor < 0) return false;
     struct stat status = {};
     const bool result = fstat(descriptor, &status) == 0 && S_ISDIR(status.st_mode);
     close(descriptor);
     return result;
+#endif
 }
 
 static bool createDirectory(const char *path) {
+#if defined(__aarch64__)
+    const long result = nmmpRawMkdirAt(AT_FDCWD, path, 0700);
+    if (result == 0) return true;
+    return result == -EEXIST && directory(path);
+#else
     if (mkdir(path, 0700) == 0) return true;
     return errno == EEXIST && directory(path);
+#endif
 }
 
 static bool ensureParents(char *path, size_t rootLength) {
@@ -205,6 +262,16 @@ static bool ensureParents(char *path, size_t rootLength) {
 static bool writeAll(int descriptor, const uint8_t *data, size_t size) {
     size_t written = 0;
     while (written < size) {
+#if defined(__aarch64__)
+        const long result = nmmpRawWrite(descriptor, data + written, size - written);
+        if (result > 0) {
+            written += static_cast<size_t>(result);
+        } else if (result == -EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+#else
         const ssize_t result = write(descriptor, data + written, size - written);
         if (result > 0) {
             written += static_cast<size_t>(result);
@@ -213,38 +280,58 @@ static bool writeAll(int descriptor, const uint8_t *data, size_t size) {
         } else {
             return false;
         }
+#endif
     }
     return true;
 }
 
 static bool persistOne(char *path, size_t rootLength) {
+    if (!path || !path[0]) return false;
     if (!ensureParents(path, rootLength)) return false;
+#if defined(__aarch64__)
+    const long fdLong = nmmpRawOpenAt(AT_FDCWD, path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fdLong < 0) return fdLong == -EEXIST && regularFile(path);
+    const int descriptor = static_cast<int>(fdLong);
+#else
     const int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (descriptor < 0) return errno == EEXIST && regularFile(path);
+#endif
 
     uint8_t content[32];
     nmmpSha256(reinterpret_cast<const uint8_t *>(path), strlen(path), content);
     const bool complete = writeAll(descriptor, content, sizeof(content));
     memset(content, 0, sizeof(content));
+#if defined(__aarch64__)
+    if (complete) nmmpRawFsync(descriptor);
+    nmmpRawClose(descriptor);
+#else
     if (complete) fsync(descriptor);
     close(descriptor);
+#endif
     // File existence is the marker contract, including a short write caused by
     // storage exhaustion after the inode was created.
     return regularFile(path);
 }
 
 static bool present(const MarkerPaths &paths) {
-    return regularFile(paths.primary) || regularFile(paths.fallback);
+    return regularFile(paths.primary)
+            || regularFile(paths.fallback)
+            || regularFile(paths.internal);
 }
 
-static bool persist(const char *root, const char *packageName) {
+static bool persist(const char *root, const char *internalRoot, const char *packageName) {
     MarkerPaths paths = {};
     size_t rootLength;
     size_t packageLength;
     if (!validInputs(root, packageName, &rootLength, &packageLength)
-            || !buildPaths(root, packageName, &paths)) return false;
-    if (persistOne(paths.primary, rootLength)) return true;
-    return persistOne(paths.fallback, rootLength);
+            || !buildPaths(root, internalRoot, packageName, &paths)) return false;
+    const bool wroteExternal = persistOne(paths.primary, rootLength)
+            || persistOne(paths.fallback, rootLength);
+    // Also persist inside app-private storage so permanent blacklisting succeeds even when
+    // external storage permission is not granted at cold start, and survives external wipes.
+    const bool wroteInternal = paths.internal[0]
+            && persistOne(paths.internal, paths.internalEnsureRootLength);
+    return wroteExternal || wroteInternal;
 }
 
 }  // namespace
@@ -256,12 +343,18 @@ bool nmmpProtectionMarkerPresent() {
 
 bool nmmpProtectionMarkerPersist() {
     char root[sizeof(kStorageRoot) + 1];
+    char internalRoot[sizeof(kInternalStorageRoot) + 1];
     for (size_t i = 0; i < sizeof(kStorageRoot); ++i) {
         root[i] = static_cast<char>(kStorageRoot[i] ^ kMask);
     }
     root[sizeof(kStorageRoot)] = '\0';
-    const bool result = persist(root, NMMP_VM_PACKAGE_NAME);
+    for (size_t i = 0; i < sizeof(kInternalStorageRoot); ++i) {
+        internalRoot[i] = static_cast<char>(kInternalStorageRoot[i] ^ kMask);
+    }
+    internalRoot[sizeof(kInternalStorageRoot)] = '\0';
+    const bool result = persist(root, internalRoot, NMMP_VM_PACKAGE_NAME);
     memset(root, 0, sizeof(root));
+    memset(internalRoot, 0, sizeof(internalRoot));
     return result;
 }
 
@@ -273,7 +366,7 @@ bool nmmpProtectionMarkerBuildPathsForTest(const char *root,
                                            char *fallback,
                                            size_t fallbackCapacity) {
     MarkerPaths paths = {};
-    if (!primary || !fallback || !buildPaths(root, packageName, &paths)) return false;
+    if (!primary || !fallback || !buildPaths(root, nullptr, packageName, &paths)) return false;
     const size_t primaryLength = strlen(paths.primary);
     const size_t fallbackLength = strlen(paths.fallback);
     if (primaryLength + 1 > primaryCapacity || fallbackLength + 1 > fallbackCapacity) return false;
@@ -284,10 +377,23 @@ bool nmmpProtectionMarkerBuildPathsForTest(const char *root,
 
 bool nmmpProtectionMarkerPresentForTest(const char *root, const char *packageName) {
     MarkerPaths paths = {};
-    return buildPaths(root, packageName, &paths) && present(paths);
+    return buildPaths(root, nullptr, packageName, &paths) && present(paths);
 }
 
 bool nmmpProtectionMarkerPersistForTest(const char *root, const char *packageName) {
-    return persist(root, packageName);
+    return persist(root, nullptr, packageName);
+}
+
+bool nmmpProtectionMarkerPresentWithInternalForTest(const char *root,
+                                                    const char *internalRoot,
+                                                    const char *packageName) {
+    MarkerPaths paths = {};
+    return buildPaths(root, internalRoot, packageName, &paths) && present(paths);
+}
+
+bool nmmpProtectionMarkerPersistWithInternalForTest(const char *root,
+                                                    const char *internalRoot,
+                                                    const char *packageName) {
+    return persist(root, internalRoot, packageName);
 }
 #endif

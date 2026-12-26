@@ -226,6 +226,8 @@ static bool verifyApkAndActivate(const char *packageNameValue,
 
     struct stat status = {};
     NmmpSignerCertificate apkCertificate = {nullptr, 0};
+    uint64_t artifactProof = UINT64_C(0xdeadbeefcafebabe);
+    const size_t packageNameLen = std::strlen(packageNameValue);
     const bool parsed = nmmpRawFstat(static_cast<int>(descriptor), &status) == 0
                         && S_ISREG(status.st_mode)
                         && status.st_size > 0
@@ -233,29 +235,39 @@ static bool verifyApkAndActivate(const char *packageNameValue,
                                 static_cast<int>(descriptor),
                                 static_cast<uint64_t>(status.st_size),
                                 &apkCertificate)
-                        && nmmpVerifySignedArtifactApk(static_cast<int>(descriptor), NMMP_ARTIFACT_PUBLIC_KEY,
+                        && nmmpVerifySignedArtifactApkWithProof(
+                                static_cast<int>(descriptor), NMMP_ARTIFACT_PUBLIC_KEY,
                                 sizeof(NMMP_ARTIFACT_PUBLIC_KEY), NMMP_VM_BUILD_ID,
-                                reinterpret_cast<const uint8_t *>(packageNameValue), std::strlen(packageNameValue));
+                                reinterpret_cast<const uint8_t *>(packageNameValue), packageNameLen,
+                                &artifactProof);
     nmmpRawClose(static_cast<int>(descriptor));
     if (!parsed) {
         nmmpFreeSignerCertificate(&apkCertificate);
         secureZero(&status, sizeof(status));
+        secureZero(&artifactProof, sizeof(artifactProof));
         secureZero(expectedDigest, sizeof(expectedDigest));
         secureZero(packageManagerDigest, sizeof(packageManagerDigest));
         return false;
     }
 
     nmmpSha256(apkCertificate.data, apkCertificate.size, apkDigest);
+    const uint64_t expectedArtifactProof = nmmpArtifactBindingProofExpected(
+            NMMP_ARTIFACT_PUBLIC_KEY, sizeof(NMMP_ARTIFACT_PUBLIC_KEY), NMMP_VM_BUILD_ID,
+            reinterpret_cast<const uint8_t *>(packageNameValue), packageNameLen);
     const bool matched = constantTimeEqual(
             expectedDigest, apkDigest, kSignerDigestSize)
                          && constantTimeEqual(
-            packageManagerDigest, apkDigest, kSignerDigestSize);
+            packageManagerDigest, apkDigest, kSignerDigestSize)
+                         && artifactProof == expectedArtifactProof;
+    // Couple artifact verification proof into bindingMask so patching the bool return corrupts the key.
     uint64_t bindingMask = matched
-                                 ? deriveBindingMask(
+                                 ? (deriveBindingMask(
                                          packageNameValue,
                                          apkCertificate.data,
                                          apkCertificate.size)
+                                    ^ (artifactProof ^ expectedArtifactProof))
                                  : 0;
+    secureZero(&artifactProof, sizeof(artifactProof));
     nmmpFreeSignerCertificate(&apkCertificate);
     secureZero(&status, sizeof(status));
     secureZero(expectedDigest, sizeof(expectedDigest));

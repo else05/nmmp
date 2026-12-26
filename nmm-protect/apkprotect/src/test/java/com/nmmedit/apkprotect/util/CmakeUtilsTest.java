@@ -203,6 +203,7 @@ public class CmakeUtilsTest {
                 directory, "vm/include/ProtectionManifestConfig.h").toPath()),
                 StandardCharsets.UTF_8);
         assertTrue(content.contains("#define NMMP_PROTECTION_MANIFEST_VERSION 1"));
+        assertTrue(content.contains("#define NMMP_PROTECTION_POLICY_FLAGS "));
         assertTrue(content.contains(String.format("0x%02x", manifest.getId()[0] & 0xff)));
     }
 }

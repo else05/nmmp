@@ -296,7 +296,7 @@ public class DemandModuleTest {
         assertTrue(wrapperStart >= 0 && wrapperEnd > wrapperStart);
         String wrapper = code.substring(wrapperStart, wrapperEnd);
         assertTrue(wrapper.contains("if (!nmmp_vm_require_ready())"));
-        assertTrue(wrapper.contains("if (!nmmpProtectionVerifySensitiveCall(env))"));
+        assertTrue(wrapper.contains("if (!nmmpProtectionVerifySensitiveCallAt(env, nmmp_now))"));
         assertFalse(wrapper.contains("nmmp_require_ready(env)"));
         assertFalse(code.contains("vmExecute(env,"));
         assertFalse(code.contains("vmEncodedCode"));

@@ -433,30 +433,48 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
     if (!decoded || !tables(&c) || !program_headers(&c) || !dynamic_table(&c) || !versions(&c) || !symbols(&c) ||
         !relocation_table(&c, c.dynamic.rela, c.dynamic.relasz, NULL, NULL) ||
         !relocation_table(&c, c.dynamic.jmprel, c.dynamic.pltsz, NULL, NULL)) return -1;
-    /* Reject duplicate relocation targets in linear space before writing any GOT. */
-    uint8_t *targets = calloc((size_t)((c.high - c.low) / 8 + 1), 1);
+    /* Reject duplicate relocation targets in linear space (1 bit per 8-byte slot). */
+    const size_t target_bits = (size_t)((c.high - c.low) / 8 + 1);
+    uint8_t *targets = calloc((target_bits + 7) / 8, 1);
     if (!targets) return -2;
     uint64_t ra[2] = {c.dynamic.rela, c.dynamic.jmprel}, rz[2] = {c.dynamic.relasz, c.dynamic.pltsz};
     for (unsigned t = 0; t < 2; ++t) for (uint64_t i = 0; i < rz[t]; i += 24) {
         const uint8_t *r = at(&c, ra[t] + i, 24);
         if (!nmmp_u32(r + 8)) continue;
         size_t index = (size_t)((nmmp_u64(r) - c.low) / 8);
-        if (targets[index]) { free(targets); return -1; }
-        targets[index] = 1;
+        const uint8_t mask = (uint8_t)(1u << (index & 7u));
+        if (targets[index >> 3] & mask) { free(targets); return -1; }
+        targets[index >> 3] |= mask;
     }
     free(targets);
+    typedef struct {
+        char expected_path[5][PATH_MAX];
+        char verified_fname[5][PATH_MAX];
+        char actual_path[PATH_MAX];
+        struct stat expected_stat[5];
+        int identity_ready[5];
+    } DepIdentityCache;
     NmmpModule *m = calloc(1, sizeof(*m));
     uintptr_t *resolved = calloc(c.nsym, sizeof(*resolved));
-    if (!m || !resolved) { free(m); free(resolved); return -2; }
+    DepIdentityCache *dep_cache = calloc(1, sizeof(*dep_cache));
+    if (!m || !resolved || !dep_cache) { free(m); free(resolved); free(dep_cache); return -2; }
     m->size = (size_t)(c.high - c.low);
     void *mapping = mmap(NULL, m->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) goto failed;
     m->mapping = mapping;
     if ((uintptr_t)mapping < c.low) goto failed;
     m->bias = (uintptr_t)mapping - c.low;
-    /* Only LOAD-owned pages become writable; no executable page exists yet. */
-    for (uint64_t addr = c.low; addr < c.high; addr += c.page)
-        if (page_flags(&c, addr) && mprotect((void *)(m->bias + addr), c.page, PROT_READ | PROT_WRITE)) goto failed;
+    /* Only LOAD-owned pages become writable; coalesce contiguous page runs. */
+    for (uint64_t addr = c.low; addr < c.high;) {
+        if (!page_flags(&c, addr)) {
+            addr += c.page;
+            continue;
+        }
+        uint64_t run_start = addr;
+        addr += c.page;
+        while (addr < c.high && page_flags(&c, addr)) addr += c.page;
+        if (mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), PROT_READ | PROT_WRITE)) goto failed;
+    }
     for (uint32_t i = 0; i < c.nseg; ++i) {
         const Segment *s = &c.segments[i];
         memcpy((void *)(m->bias + s->addr), decoded + s->offset, (size_t)s->filesz);
@@ -473,12 +491,18 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         /* Anonymous pages already zero BSS, including tails sharing LOAD pages. */
     }
     m->segment_count = c.nseg;
+    /* Cache canonical path/stat per public dependency (max 5) on heap to avoid large stack frames and O(imports) syscalls. */
     for (uint32_t i = 0; i < c.dynamic.needed_count; ++i) {
         char path[64];
         snprintf(path, sizeof(path), "/system/lib64/%s", string_at(&c, c.dynamic.needed[i]));
         void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
         if (!handle) goto failed;
         m->dependencies[m->dependency_count++] = handle;
+        dep_cache->verified_fname[i][0] = '\0';
+        if (realpath(path, dep_cache->expected_path[i]) && !stat(path, &dep_cache->expected_stat[i])
+                && S_ISREG(dep_cache->expected_stat[i].st_mode)) {
+            dep_cache->identity_ready[i] = 1;
+        }
     }
     const uint8_t *syms = at(&c, c.dynamic.symbols, c.nsym * 24);
     for (uint32_t i = 1; i < c.nsym; ++i) {
@@ -489,8 +513,9 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         const uint8_t *p = c.imports + i * 20;
         uint32_t sym = nmmp_u32(p), dep = nmmp_u32(p + 4);
         void *handle = NULL;
+        uint32_t dep_index = 0;
         for (uint32_t j = 0; j < c.dynamic.needed_count; ++j)
-            if (c.dynamic.needed[j] == dep) handle = m->dependencies[j];
+            if (c.dynamic.needed[j] == dep) { handle = m->dependencies[j]; dep_index = j; break; }
         const char *name = string_at(&c, nmmp_u32(syms + sym * 24));
         dlerror();
         void *value = dlsym(handle, name);
@@ -505,18 +530,27 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         }
         if (!missing) {
             Dl_info identity;
-            if (!dladdr(value, &identity) || !identity.dli_fname) goto failed;
-            char expected[64], actual_path[PATH_MAX], expected_path[PATH_MAX];
-            struct stat actual_stat, expected_stat;
-            snprintf(expected, sizeof(expected), "/system/lib64/%s", string_at(&c, dep));
-            if (!realpath(identity.dli_fname, actual_path) || !realpath(expected, expected_path) ||
-                strcmp(actual_path, expected_path) || stat(actual_path, &actual_stat) ||
-                stat(expected, &expected_stat) || !S_ISREG(actual_stat.st_mode) ||
-                actual_stat.st_dev != expected_stat.st_dev || actual_stat.st_ino != expected_stat.st_ino) goto failed;
+            if (!dladdr(value, &identity) || !identity.dli_fname || !dep_cache->identity_ready[dep_index]) goto failed;
+            if (!dep_cache->verified_fname[dep_index][0]
+                    || strcmp(identity.dli_fname, dep_cache->verified_fname[dep_index])) {
+                struct stat actual_stat;
+                if (!realpath(identity.dli_fname, dep_cache->actual_path)
+                        || strcmp(dep_cache->actual_path, dep_cache->expected_path[dep_index])
+                        || stat(dep_cache->actual_path, &actual_stat)
+                        || !S_ISREG(actual_stat.st_mode)
+                        || actual_stat.st_dev != dep_cache->expected_stat[dep_index].st_dev
+                        || actual_stat.st_ino != dep_cache->expected_stat[dep_index].st_ino) goto failed;
+                const size_t fname_len = strlen(identity.dli_fname);
+                if (fname_len < sizeof(dep_cache->verified_fname[dep_index])) {
+                    memcpy(dep_cache->verified_fname[dep_index], identity.dli_fname, fname_len + 1);
+                }
+            }
         }
         /* Unresolved weak S=0; addend checks are identical for all supported S+A relocations. */
         resolved[sym] = missing ? 0 : (uintptr_t)value;
     }
+    free(dep_cache);
+    dep_cache = NULL;
     if (!relocation_table(&c, c.dynamic.rela, c.dynamic.relasz, m, resolved) ||
         !relocation_table(&c, c.dynamic.jmprel, c.dynamic.pltsz, m, resolved)) goto failed;
     m->bootstrap = (void *)resolved[c.entry];
@@ -531,19 +565,34 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         const Segment *s = &c.segments[i];
         if (s->flags & 1) __builtin___clear_cache((char *)(m->bias + s->addr), (char *)(m->bias + s->addr + s->memsz));
     }
-    for (uint64_t addr = c.low; addr < c.high; addr += c.page) {
+    /* Apply final page protections (including RELRO), coalescing contiguous equal-prot runs. */
+    for (uint64_t addr = c.low; addr < c.high;) {
         int flags = page_flags(&c, addr);
-        int prot = (flags & 4 ? PROT_READ : 0) | (flags & 2 ? PROT_WRITE : 0) | (flags & 1 ? PROT_EXEC : 0);
+        int run_prot = (flags & 4 ? PROT_READ : 0) | (flags & 2 ? PROT_WRITE : 0) | (flags & 1 ? PROT_EXEC : 0);
         if (overlap(addr, c.page, c.relro_addr, c.relro_size)) {
             if (!flags || (flags & 1)) goto failed;
-            prot &= ~PROT_WRITE;
+            run_prot &= ~PROT_WRITE;
         }
-        if (mprotect((void *)(m->bias + addr), c.page, prot)) goto failed;
+        uint64_t run_start = addr;
+        addr += c.page;
+        while (addr < c.high) {
+            int next_flags = page_flags(&c, addr);
+            int next_prot = (next_flags & 4 ? PROT_READ : 0) | (next_flags & 2 ? PROT_WRITE : 0) | (next_flags & 1 ? PROT_EXEC : 0);
+            if (overlap(addr, c.page, c.relro_addr, c.relro_size)) {
+                if (!next_flags || (next_flags & 1)) goto failed;
+                next_prot &= ~PROT_WRITE;
+            }
+            if (next_prot != run_prot) break;
+            addr += c.page;
+        }
+        if (mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), run_prot)) goto failed;
     }
+    free(dep_cache);
     free(resolved);
     *out = m;
     return 0;
 failed:
+    free(dep_cache);
     free(resolved);
     nmmp_discard_image(m);
     return -3;

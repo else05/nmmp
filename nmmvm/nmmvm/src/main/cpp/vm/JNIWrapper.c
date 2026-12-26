@@ -31,6 +31,10 @@ static jobject AllocObject(JNIEnv *env, jclass cls) {
     return (*env)->AllocObject(env, cls);
 }
 
+static jobject NewObjectA(JNIEnv *env, jclass cls, jmethodID methodId, const jvalue *v) {
+    return (*env)->NewObjectA(env, cls, methodId, v);
+}
+
 static jboolean IsInstanceOf(JNIEnv *env, jobject obj, jclass cls) {
     return (*env)->IsInstanceOf(env, obj, cls);
 }
@@ -470,6 +474,7 @@ static const JNIWrapper wrapperImp = {
         .IsSameObject=IsSameObject,
         .NewLocalRef=NewLocalRef,
         .AllocObject=AllocObject,
+        .NewObjectA=NewObjectA,
         .IsInstanceOf=IsInstanceOf,
         .CallObjectMethodA=CallObjectMethodA,
         .CallBooleanMethodA=CallBooleanMethodA,

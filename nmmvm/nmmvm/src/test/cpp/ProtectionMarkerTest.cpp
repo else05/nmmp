@@ -76,5 +76,24 @@ int main() {
     CHECK(!nmmpProtectionMarkerPresentForTest(fallbackRoot, "com.example.other"));
 
     CHECK(nftw(fallbackRoot, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+
+    // When both external primary and external app fallback are unwritable (e.g., no storage permission),
+    // internal app-private storage (/data/user/0/<pkg>/files) must still persist the permanent blacklist.
+    char blockedRootTemplate[] = "/tmp/nmmp-marker-blocked-XXXXXX";
+    const char *blockedRoot = mkdtemp(blockedRootTemplate);
+    char internalRootTemplate[] = "/tmp/nmmp-marker-internal-XXXXXX";
+    const char *internalRoot = mkdtemp(internalRootTemplate);
+    CHECK(blockedRoot && internalRoot);
+    char pkgDir[768];
+    snprintf(pkgDir, sizeof(pkgDir), "%s/%s", internalRoot, packageName);
+    CHECK(mkdir(pkgDir, 0700) == 0);
+    CHECK(chmod(blockedRoot, 0500) == 0);
+    CHECK(!nmmpProtectionMarkerPresentWithInternalForTest(blockedRoot, internalRoot, packageName));
+    CHECK(nmmpProtectionMarkerPersistWithInternalForTest(blockedRoot, internalRoot, packageName));
+    CHECK(nmmpProtectionMarkerPresentWithInternalForTest(blockedRoot, internalRoot, packageName));
+    CHECK(!nmmpProtectionMarkerPresentWithInternalForTest(blockedRoot, internalRoot, "com.example.other"));
+    CHECK(chmod(blockedRoot, 0700) == 0);
+    CHECK(nftw(blockedRoot, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    CHECK(nftw(internalRoot, removeEntry, 16, FTW_DEPTH | FTW_PHYS) == 0);
     return 0;
 }

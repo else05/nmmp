@@ -14,6 +14,7 @@ struct Baseline {
     NmmpImportSlot imports[NMMP_PRIVATE_MAX_IMPORT_SLOTS];
 };
 static const Baseline *baseline;
+static uint32_t gOuterStartupVerified;
 bool range(uint64_t offset, uint64_t length, size_t size) {
     return offset <= size && length <= size - offset;
 }
@@ -74,57 +75,86 @@ bool nmmpBuildOuterCodeBaseline(const uint8_t *image, size_t size,
     return true;
 }
 
-bool nmmpPrepareOuterImageFromApk(int fd, const NmmpArtifactEntry *entries,
-        size_t count, uintptr_t anchor) {
-    if (fd < 0 || !entries || !count || count > NMMP_ARTIFACT_MAX_ENTRIES || !anchor
-            || __atomic_load_n(&baseline, __ATOMIC_ACQUIRE)) return false;
-    auto *modules = static_cast<NmmpLoadedModules *>(std::malloc(sizeof(NmmpLoadedModules)));
-    if (!modules) return false;
-    nmmpReadLoadedModules(modules, anchor);
+bool nmmpLocateOuterEntry(const NmmpArtifactEntry *entries, size_t count, uintptr_t anchor,
+        size_t *entryIndex, NmmpLoadedModule *outerModule, NmmpLoadedModule *libcModule) {
+    if (!entries || !count || count > NMMP_ARTIFACT_MAX_ENTRIES || !anchor
+            || !entryIndex || !outerModule || !libcModule) return false;
+    NmmpLoadedModules modules = {};
+    nmmpReadLoadedModules(&modules, anchor);
     const NmmpLoadedModule *outer = nullptr;
-    NmmpLoadedModule libcModule = {};
-    if (modules->complete) for (size_t i = 0; i < modules->count; ++i) {
-        const auto &candidate = modules->modules[i];
+    NmmpLoadedModule foundLibc = {};
+    bool valid = modules.complete;
+    if (valid) for (size_t i = 0; i < modules.count; ++i) {
+        const auto &candidate = modules.modules[i];
         if (!std::strcmp(candidate.name, "/system/lib64/libc.so")
                 || !std::strcmp(candidate.name, "/apex/com.android.runtime/lib64/bionic/libc.so")) {
-            if (libcModule.count) { std::free(modules); return false; }
-            libcModule = candidate;
+            if (foundLibc.count) { valid = false; break; }
+            foundLibc = candidate;
         }
         for (size_t j = 0; j < candidate.count; ++j) {
             if (anchor >= candidate.loads[j].start && anchor < candidate.loads[j].end) {
-                if (outer) { std::free(modules); return false; }
+                if (outer) { valid = false; break; }
                 outer = &candidate;
             }
         }
+        if (!valid) break;
     }
-    if (!outer || !libcModule.count) { std::free(modules); return false; }
-    const NmmpLoadedModule outerModule = *outer;
-    std::free(modules);
-    outer = &outerModule;
-    const char *name = std::strrchr(outer->name, '/');
-    name = name ? name + 1 : outer->name;
+    if (!valid || !outer || !foundLibc.count) {
+        nmmpFreeLoadedModules(&modules);
+        return false;
+    }
+    *outerModule = *outer;
+    *libcModule = foundLibc;
+    nmmpFreeLoadedModules(&modules);
+    const char *name = std::strrchr(outerModule->name, '/');
+    name = name ? name + 1 : outerModule->name;
+    const size_t nameLen = std::strlen(name);
     const char prefix[] = "lib/arm64-v8a/";
-    const NmmpArtifactEntry *entry = nullptr;
+    size_t matched = count;
     for (size_t i = 0; i < count; ++i) {
-        if (entries[i].name_size == sizeof(prefix) - 1 + std::strlen(name)
+        if (entries[i].name_size == sizeof(prefix) - 1 + nameLen
                 && !std::memcmp(entries[i].name, prefix, sizeof(prefix) - 1)
-                && !std::memcmp(entries[i].name + sizeof(prefix) - 1, name, std::strlen(name))) {
-            if (entry) return false;
-            entry = entries + i;
+                && !std::memcmp(entries[i].name + sizeof(prefix) - 1, name, nameLen)) {
+            if (matched != count) return false;
+            matched = i;
         }
     }
-    uint8_t *image = nullptr;
+    if (matched == count) {
+        // On some Android 8.0 ROMs with extractNativeLibs="false", dl_iterate_phdr
+        // reports only ".../base.apk" without "!/lib/arm64-v8a/<soname>".
+        // Fall back only when the inventory contains a unique arm64-v8a core .so;
+        // nmmpBuildOuterCodeBaseline still cryptographically verifies PT_LOAD layout and digests.
+        const size_t outerPathLen = std::strlen(outerModule->name);
+        if (outerPathLen >= 4 && !std::memcmp(outerModule->name + outerPathLen - 4, ".apk", 4)) {
+            for (size_t i = 0; i < count; ++i) {
+                const size_t entryLen = entries[i].name_size;
+                if (entryLen > sizeof(prefix) - 1 + 3
+                        && !std::memcmp(entries[i].name, prefix, sizeof(prefix) - 1)
+                        && !std::memcmp(entries[i].name + entryLen - 3, ".so", 3)) {
+                    if (matched != count) return false;
+                    matched = i;
+                }
+            }
+        }
+    }
+    if (matched == count) return false;
+    *entryIndex = matched;
+    return true;
+}
+
+bool nmmpPrepareOuterImageFromBuffer(const NmmpLoadedModule *outer, const NmmpLoadedModule *libcModule,
+        const uint8_t *image, size_t size) {
+    if (!outer || !libcModule || !image || !size
+            || __atomic_load_n(&baseline, __ATOMIC_ACQUIRE)) return false;
     uint8_t *libcImage = nullptr;
     size_t libcSize = 0;
     Baseline pending = {};
-    const bool valid = entry && nmmpReadArtifactImage(fd, entry, &image)
-            && nmmpBuildOuterCodeBaseline(image, static_cast<size_t>(entry->size), outer, pending.segments, &pending.count)
+    const bool valid = nmmpBuildOuterCodeBaseline(image, size, outer, pending.segments, &pending.count)
             && nmmpVerifyExecutableSegments(pending.segments, pending.count) == NMMP_NATIVE_MATCH
-            && nmmpReadSystemLibc(&libcModule, &libcImage, &libcSize)
-            && nmmpBuildOuterImportBaseline(image, static_cast<size_t>(entry->size), outer,
-                    libcImage, libcSize, &libcModule, pending.imports, &pending.importCount)
+            && nmmpReadSystemLibc(libcModule, &libcImage, &libcSize)
+            && nmmpBuildOuterImportBaseline(image, size, outer,
+                    libcImage, libcSize, libcModule, pending.imports, &pending.importCount)
             && (pending.importCount == 0 || nmmpVerifyImportSlots(pending.imports, pending.importCount) == NMMP_NATIVE_MATCH);
-    std::free(image);
     std::free(libcImage);
     if (!valid) return false;
     void *memory = mmap(nullptr, sizeof(Baseline), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -137,7 +167,29 @@ bool nmmpPrepareOuterImageFromApk(int fd, const NmmpArtifactEntry *entries,
         munmap(memory, sizeof(Baseline));
         return false;
     }
+    __atomic_store_n(&gOuterStartupVerified, 1, __ATOMIC_RELEASE);
     return true;
+}
+
+bool nmmpConsumeOuterStartupVerified() {
+    uint32_t expected = 1;
+    return __atomic_load_n(&baseline, __ATOMIC_ACQUIRE) != nullptr
+            && __atomic_compare_exchange_n(&gOuterStartupVerified, &expected, 0, false,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+bool nmmpPrepareOuterImageFromApk(int fd, const NmmpArtifactEntry *entries,
+        size_t count, uintptr_t anchor) {
+    if (fd < 0 || __atomic_load_n(&baseline, __ATOMIC_ACQUIRE)) return false;
+    size_t index = 0;
+    NmmpLoadedModule outerModule = {};
+    NmmpLoadedModule libcModule = {};
+    if (!nmmpLocateOuterEntry(entries, count, anchor, &index, &outerModule, &libcModule)) return false;
+    uint8_t *image = nullptr;
+    const bool ok = nmmpReadArtifactImage(fd, entries + index, &image)
+            && nmmpPrepareOuterImageFromBuffer(&outerModule, &libcModule, image, static_cast<size_t>(entries[index].size));
+    std::free(image);
+    return ok;
 }
 
 NmmpNativeIntegrityResult nmmpVerifyOuterImage() {

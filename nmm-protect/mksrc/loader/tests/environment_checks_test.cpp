@@ -10,7 +10,15 @@ int main() {
     check(prctl(PR_GET_NAME, previous) == 0);
     check(prctl(PR_SET_NAME, "nmmp-test") == 0);
     check(nmmpCheckThreadNames() == NMMP_CHECK_PASS);
+    check(prctl(PR_SET_NAME, "gmain") == 0);
+    check(nmmpCheckThreadNames() == NMMP_CHECK_PASS);
+    check(prctl(PR_SET_NAME, "gdbus") == 0);
+    check(nmmpCheckThreadNames() == NMMP_CHECK_PASS);
     check(prctl(PR_SET_NAME, "GuM-Js-LoOp") == 0);
+    check(nmmpCheckThreadNames() == NMMP_CHECK_SIGNAL);
+    check(prctl(PR_SET_NAME, "pool-frida") == 0);
+    check(nmmpCheckThreadNames() == NMMP_CHECK_SIGNAL);
+    check(prctl(PR_SET_NAME, "frida-agent") == 0);
     check(nmmpCheckThreadNames() == NMMP_CHECK_SIGNAL);
     check(prctl(PR_SET_NAME, previous) == 0);
     check(nmmpProbeLoopbackPort(0) == NMMP_CHECK_NOT_APPLICABLE);

@@ -52,7 +52,7 @@ int main() {
     NmmpImportSlot slot = {reinterpret_cast<uintptr_t>(slotValue), 0, 1, 0};
     nmmp_private_import_slots = &slot;
     nmmp_private_import_slot_count = 1;
-    for (uint32_t id = 1; id <= 6; ++id) {
+    for (uint32_t id = 1; id <= NMMP_MAX_CRITICAL_IMPORT_ID; ++id) {
         slot.symbol_id = id;
         check(nmmpVerifyImportSlots(&slot, 1) == NMMP_NATIVE_MATCH);
     }
@@ -64,7 +64,7 @@ int main() {
     check(nmmpVerifyImportSlots(nullptr, 0) == NMMP_NATIVE_NOT_APPLICABLE);
     check(nmmpVerifyImportSlots(nullptr, 1) == NMMP_NATIVE_UNAVAILABLE);
     check(nmmpVerifyImportSlots(&slot, NMMP_PRIVATE_MAX_IMPORT_SLOTS + 1) == NMMP_NATIVE_UNAVAILABLE);
-    slot.symbol_id = 7;
+    slot.symbol_id = NMMP_MAX_CRITICAL_IMPORT_ID + 1;
     check(nmmpVerifyImportSlots(&slot, 1) == NMMP_NATIVE_UNAVAILABLE);
     slot.symbol_id = 1;
     check(!mprotect(memory + executableSize, page, PROT_NONE));

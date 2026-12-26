@@ -69,7 +69,7 @@ int main(void) {
             case 1: altered.import_slots = NULL; break;
             case 2: bad[0].address = start; break; // executable segment
             case 3: bad[0].address = start + 384; break;
-            case 4: bad[0].symbol_id = 5; break;
+            case 4: bad[0].symbol_id = NMMP_MAX_CRITICAL_IMPORT_ID + 1; break;
             case 5: bad[0].reserved = 1; break;
             case 6: ++bad[0].address; break;
             case 7: altered.import_slot_count = 2; break;

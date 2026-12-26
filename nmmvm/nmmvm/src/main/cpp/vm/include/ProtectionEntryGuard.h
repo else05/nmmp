@@ -14,7 +14,14 @@ static inline uint64_t nmmpMonotonicNanosHw(void) {
     __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(cnt));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
     if (freq != 0) {
-        const uint64_t ns = (uint64_t)(((unsigned __int128)cnt * UINT64_C(1000000000)) / freq);
+        const uint64_t sec = cnt / freq;
+        uint64_t rem = cnt % freq;
+        uint64_t div = freq;
+        while (div > UINT64_C(18000000000)) {
+            rem >>= 1;
+            div >>= 1;
+        }
+        const uint64_t ns = sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / div;
         return ns ? ns : UINT64_C(1);
     }
     struct timespec ts = {0, 0};

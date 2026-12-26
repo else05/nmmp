@@ -75,6 +75,8 @@ static bool gWorkerRunning;
 static bool gWorkerPending;
 static bool gWorkerStop;
 static bool gWorkerStopping;
+// Reused single-writer snapshot buffer for startup + background worker rounds (~416 KB).
+static NmmpMapsSnapshot *gSampleMaps;
 
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
 static uint64_t gDiagnosticRound;
@@ -632,7 +634,10 @@ static void sample(JNIEnv *env, jobject context,
         NmmpCheckStatus origins = NMMP_CHECK_UNKNOWN;
         {
             NMMP_CHECK_TIMER("MapsTotal");
-            sharedMaps = static_cast<NmmpMapsSnapshot *>(std::malloc(sizeof(NmmpMapsSnapshot)));
+            if (!gSampleMaps) {
+                gSampleMaps = static_cast<NmmpMapsSnapshot *>(std::malloc(sizeof(NmmpMapsSnapshot)));
+            }
+            sharedMaps = gSampleMaps;
             if (sharedMaps) {
                 {
                     NMMP_CHECK_TIMER("ProcessMaps");
@@ -710,7 +715,6 @@ static void sample(JNIEnv *env, jobject context,
     }
     applyArtEvidence(&result, mapsReady ? sharedMaps : nullptr, modulesReady ? &sharedModules : nullptr);
     nmmpFreeLoadedModules(&sharedModules);
-    std::free(sharedMaps);
     // In ENFORCE mode, permanently blacklist on debug, Frida/Xposed injection, or code/ART tampering.
     static const uint32_t kBlacklistReasons =
             NMMP_REASON_DEBUG
@@ -1051,7 +1055,13 @@ extern "C" void nmmpProtectionMarkIntegrityFailure(void) {
 extern "C" void nmmpProtectionPolicyShutdown(void) {
     nmmpStopProcMemWatcher();
     pthread_mutex_lock(&gWorkerMutex);
-    if (!gWorkerRunning || gWorkerStopping) {
+    if (gWorkerStopping) {
+        pthread_mutex_unlock(&gWorkerMutex);
+        return;
+    }
+    if (!gWorkerRunning) {
+        std::free(gSampleMaps);
+        gSampleMaps = nullptr;
         pthread_mutex_unlock(&gWorkerMutex);
         return;
     }
@@ -1066,6 +1076,8 @@ extern "C" void nmmpProtectionPolicyShutdown(void) {
     gWorkerPending = false;
     gWorkerStop = false;
     gWorkerStopping = false;
+    std::free(gSampleMaps);
+    gSampleMaps = nullptr;
     pthread_mutex_unlock(&gWorkerMutex);
 }
 

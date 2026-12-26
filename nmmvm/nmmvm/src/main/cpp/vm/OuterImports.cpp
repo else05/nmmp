@@ -285,8 +285,26 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
 bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t *size) {
     if (!image || !size) return false;
     *image = nullptr; *size = 0;
-    if (!module || (std::strcmp(module->name, "/system/lib64/libc.so")
-            && std::strcmp(module->name, "/apex/com.android.runtime/lib64/bionic/libc.so"))) return false;
+    if (!module) return false;
+    static const volatile uint8_t kSysLibc[] = {
+            0x75,0x29,0x23,0x29,0x2e,0x3f,0x37,0x75,0x36,0x33,0x38,0x6c,0x6e,0x75,0x36,0x33,
+            0x38,0x39,0x74,0x29,0x35
+    };
+    static const volatile uint8_t kApexLibc[] = {
+            0x75,0x3b,0x2a,0x3f,0x22,0x75,0x39,0x35,0x37,0x74,0x3b,0x34,0x3e,0x28,0x35,0x33,
+            0x3e,0x74,0x28,0x2f,0x34,0x2e,0x33,0x37,0x3f,0x75,0x36,0x33,0x38,0x6c,0x6e,0x75,
+            0x38,0x33,0x35,0x34,0x33,0x39,0x75,0x36,0x33,0x38,0x39,0x74,0x29,0x35
+    };
+    char sysLibc[sizeof(kSysLibc) + 1];
+    char apexLibc[sizeof(kApexLibc) + 1];
+    for (size_t i = 0; i < sizeof(kSysLibc); ++i) sysLibc[i] = static_cast<char>(kSysLibc[i] ^ 0x5a);
+    sysLibc[sizeof(kSysLibc)] = '\0';
+    for (size_t i = 0; i < sizeof(kApexLibc); ++i) apexLibc[i] = static_cast<char>(kApexLibc[i] ^ 0x5a);
+    apexLibc[sizeof(kApexLibc)] = '\0';
+    const bool pathAllowed = !std::strcmp(module->name, sysLibc) || !std::strcmp(module->name, apexLibc);
+    std::memset(sysLibc, 0, sizeof(sysLibc));
+    std::memset(apexLibc, 0, sizeof(apexLibc));
+    if (!pathAllowed) return false;
 #if defined(__aarch64__)
     const long fdLong = nmmpRawOpenAt(AT_FDCWD, module->name, O_RDONLY | O_CLOEXEC, 0);
     if (fdLong < 0) return false;

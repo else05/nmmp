@@ -2,7 +2,6 @@
 #include "vendor/monocypher/monocypher.h"
 #include <stdlib.h>
 #include <string.h>
-#include <zlib.h>
 
 uint32_t nmmp_u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -19,12 +18,64 @@ void nmmp_free_secret(void *data, size_t size) {
     }
 }
 
+/* Strict bounds-checked built-in LZ4 raw block decompressor (zero libz.so dependency). */
+static int lz4_decompress_exact(const uint8_t *src, size_t src_len,
+                                uint8_t *dst, size_t dst_len) {
+    size_t sp = 0, dp = 0;
+    if (!dst_len) return (src_len == 1u && src[0] == 0u) ? 0 : -1;
+    while (sp < src_len) {
+        if (dp == dst_len) return -1;
+        const uint8_t token = src[sp++];
+        size_t lit_len = (size_t)(token >> 4);
+        if (lit_len == 15u) {
+            for (;;) {
+                if (sp >= src_len) return -1;
+                const uint8_t extra = src[sp++];
+                if (extra > dst_len - dp || lit_len > dst_len - dp - extra) return -1;
+                lit_len += extra;
+                if (extra != 255u) break;
+            }
+        }
+        if (lit_len > src_len - sp || lit_len > dst_len - dp) return -1;
+        if (lit_len) {
+            memcpy(dst + dp, src + sp, lit_len);
+            sp += lit_len;
+            dp += lit_len;
+        }
+        if (sp == src_len) {
+            return dp == dst_len ? 0 : -1;
+        }
+        if (src_len - sp < 2u) return -1;
+        const size_t offset = (size_t)src[sp] | ((size_t)src[sp + 1] << 8);
+        sp += 2u;
+        if (offset == 0 || offset > dp) return -1;
+        size_t match_len = (size_t)(token & 0x0fu) + 4u;
+        if ((token & 0x0fu) == 15u) {
+            for (;;) {
+                if (sp >= src_len) return -1;
+                const uint8_t extra = src[sp++];
+                if (extra > dst_len - dp || match_len > dst_len - dp - extra) return -1;
+                match_len += extra;
+                if (extra != 255u) break;
+            }
+        }
+        if (match_len > dst_len - dp) return -1;
+        for (size_t i = 0; i < match_len; ++i) {
+            dst[dp + i] = dst[dp - offset + i];
+        }
+        dp += match_len;
+    }
+    return dp == dst_len ? 0 : -1;
+}
+
 int nmmp_open_payload(const uint8_t *p, size_t size, const uint8_t key[32],
                       const uint8_t build_id[16], uint8_t **out, size_t *out_size) {
     *out = NULL;
     *out_size = 0;
-    if (!p || size < 96 || memcmp(p, "PRVPKG01", 8) || nmmp_u32(p + 8) != 1 ||
-        nmmp_u32(p + 12) != 1 || nmmp_u32(p + 16) != 183 || nmmp_u32(p + 20) != 1 ||
+    /* Non-ASCII 8-byte envelope magic (0x89,0x4e,0x50,0x1a,0x0d,0x0a,0x32,0x02) + LZ4 (id=2). */
+    if (!p || size < 96 || nmmp_u32(p) != UINT32_C(0x1a504e89) ||
+        nmmp_u32(p + 4) != UINT32_C(0x02320a0d) || nmmp_u32(p + 8) != 1 ||
+        nmmp_u32(p + 12) != 1 || nmmp_u32(p + 16) != 183 || nmmp_u32(p + 20) != 2 ||
         nmmp_u32(p + 24) != 1 || nmmp_u32(p + 28) != 80 || nmmp_u32(p + 76) ||
         crypto_verify16(p + 32, build_id)) return -1;
     uint64_t cipher_size = nmmp_u64(p + 48), decoded_size = nmmp_u64(p + 56);
@@ -41,22 +92,14 @@ int nmmp_open_payload(const uint8_t *p, size_t size, const uint8_t key[32],
         nmmp_free_secret(compressed, (size_t)cipher_size);
         return -3;
     }
-    /* Neither the allocator for decoded data nor zlib sees unauthenticated bytes. */
+    /* Neither the allocator for decoded data nor the decompressor sees unauthenticated bytes. */
     uint8_t *decoded = malloc((size_t)decoded_size);
     if (!decoded) {
         nmmp_free_secret(compressed, (size_t)cipher_size);
         return -2;
     }
-    z_stream stream = {0};
-    stream.next_in = compressed;
-    stream.avail_in = (uInt)cipher_size;
-    stream.next_out = decoded;
-    stream.avail_out = (uInt)decoded_size;
-    int initialized = inflateInit(&stream) == Z_OK;
-    status = initialized ? inflate(&stream, Z_FINISH) : Z_MEM_ERROR;
-    int valid = status == Z_STREAM_END && stream.total_in == cipher_size &&
-                stream.total_out == decoded_size;
-    if (initialized) inflateEnd(&stream);
+    int valid = lz4_decompress_exact(compressed, (size_t)cipher_size,
+                                     decoded, (size_t)decoded_size) == 0;
     nmmp_free_secret(compressed, (size_t)cipher_size);
     if (!valid) {
         nmmp_free_secret(decoded, (size_t)decoded_size);

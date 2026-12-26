@@ -19,7 +19,7 @@ target_link_libraries(nmmp_inner ${LIBNMMVM_NAME} log)
 set_target_properties(nmmp_inner PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY "${PRIVATE_DIR}" LINKER_LANGUAGE CXX
         C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN YES
-        LINK_FLAGS "-Wl,--pack-dyn-relocs=none,--hash-style=sysv,-Bsymbolic,-z,max-page-size=4096,--exclude-libs,ALL,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/loader/inner.exports")
+        LINK_FLAGS "-Wl,--rosegment,--pack-dyn-relocs=none,--hash-style=sysv,-Bsymbolic,-z,max-page-size=4096,--exclude-libs,ALL,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/loader/inner.exports")
 
 set(PRIVATE_PAYLOAD "${PRIVATE_DIR}/Payload.c")
 add_custom_command(OUTPUT "${PRIVATE_PAYLOAD}"
@@ -39,6 +39,6 @@ target_compile_options(${LIBNAME_PLACEHOLDER} PRIVATE -ffunction-sections -fdata
 if (NMMP_DIAGNOSTICS)
     target_compile_definitions(${LIBNAME_PLACEHOLDER} PRIVATE NMMP_DIAGNOSTICS=1)
 endif ()
-target_link_libraries(${LIBNAME_PLACEHOLDER} log dl z)
+target_link_libraries(${LIBNAME_PLACEHOLDER} log dl)
 set_target_properties(${LIBNAME_PLACEHOLDER} PROPERTIES C_VISIBILITY_PRESET hidden
         LINK_FLAGS "-Wl,--pack-dyn-relocs=none,-z,max-page-size=4096,--gc-sections,--exclude-libs,ALL,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/loader/outer.exports")

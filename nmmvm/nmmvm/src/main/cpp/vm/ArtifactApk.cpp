@@ -180,9 +180,15 @@ size_t lookup(const NmmpArtifactEntry *entries, size_t count, const uint8_t *nam
     return count;
 }
 
+static const size_t kContentChunkBytes = 65536u;
+
 bool content(int fd, uint64_t offset, uint32_t compressed, uint16_t method,
-             uint32_t expected_crc, const NmmpArtifactEntry &entry, uint8_t *copy = nullptr) {
-    uint8_t input[16384], output[16384];
+             uint32_t expected_crc, const NmmpArtifactEntry &entry,
+             uint8_t *ioScratch, uint8_t *copy = nullptr) {
+    uint8_t *input = ioScratch;
+    uint8_t *output = ioScratch + kContentChunkBytes;
+    const size_t inputCap = kContentChunkBytes;
+    const size_t outputCap = kContentChunkBytes;
     NmmpSha256Context hash;
     nmmpSha256Init(&hash);
     uLong crc = crc32(0, Z_NULL, 0);
@@ -193,7 +199,7 @@ bool content(int fd, uint64_t offset, uint32_t compressed, uint16_t method,
     uint32_t remaining = compressed;
     while (remaining || (method == 8 && !ended)) {
         if (method == 0 || !stream.avail_in) {
-            const size_t amount = remaining < sizeof(input) ? remaining : sizeof(input);
+            const size_t amount = remaining < inputCap ? remaining : inputCap;
             if (amount && !read(fd, offset, input, amount)) { ok = false; break; }
             offset += amount;
             remaining -= amount;
@@ -207,10 +213,10 @@ bool content(int fd, uint64_t offset, uint32_t compressed, uint16_t method,
             bytes = input;
         } else {
             stream.next_out = output;
-            stream.avail_out = sizeof(output);
+            stream.avail_out = static_cast<uInt>(outputCap);
             const uInt before = stream.avail_in;
             const int status = inflate(&stream, Z_NO_FLUSH);
-            produced = sizeof(output) - stream.avail_out;
+            produced = outputCap - stream.avail_out;
             bytes = output;
             ended = status == Z_STREAM_END;
             if ((status != Z_OK && !ended) || (!ended && !produced && before == stream.avail_in)) { ok = false; break; }
@@ -240,6 +246,11 @@ bool verify(int fd, const Directory &directory, const NmmpArtifactEntry *entries
     const uint64_t end = directory.start + directory.size;
     CentralReader reader = {};
     if (!reader.init(fd, end)) return false;
+    auto *ioScratch = static_cast<uint8_t *>(std::malloc(kContentChunkBytes * 2u));
+    if (!ioScratch) {
+        reader.destroy();
+        return false;
+    }
     uint8_t *captured = nullptr;
     uint64_t position = directory.start;
     bool ok = true;
@@ -329,9 +340,10 @@ bool verify(int fd, const Directory &directory, const NmmpArtifactEntry *entries
             if (!captured) { ok = false; break; }
             copyTarget = captured;
         }
-        if (!content(fd, data, compressed, method, crc, entry, copyTarget)) { ok = false; break; }
+        if (!content(fd, data, compressed, method, crc, entry, ioScratch, copyTarget)) { ok = false; break; }
         ++found;
     }
+    std::free(ioScratch);
     reader.destroy();
     if (!ok || position != end || found != count || (capturedOut && captureIndex < count && !captured)) {
         std::free(captured);

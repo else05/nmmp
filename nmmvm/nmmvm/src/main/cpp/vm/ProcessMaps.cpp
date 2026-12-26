@@ -63,7 +63,7 @@ void nmmpParseMaps(NmmpMapsSnapshot *snapshot, NmmpMapsRead read, void *context)
     snapshot->count = snapshot->namesSize = 0;
     snapshot->status = NMMP_MAPS_INVALID;
     if (!read) return;
-    char buffer[32768], line[4096];
+    char buffer[4096], line[4096];
     size_t used = 0, total = 0;
     unsigned interruptions = 0;
     for (;;) {

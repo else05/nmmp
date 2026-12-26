@@ -76,6 +76,11 @@ typedef struct {
     uint64_t relro_addr, relro_size;
     size_t page;
     uint64_t low, high;
+    uint64_t hash_size;
+    uint64_t ver_ranges[326][2];
+    unsigned ver_range_count;
+    uint64_t note_ranges[8][2];
+    unsigned note_range_count;
     uint32_t version_names[256], version_providers[256];
 } Content;
 
@@ -124,9 +129,26 @@ static const char *string_at(const Content *c, uint32_t offset) {
     const uint8_t *p = at(c, d->strings + offset, d->strsz - offset);
     return p && memchr(p, 0, (size_t)d->strsz - offset) ? (const char *)p : NULL;
 }
+static int eq_xor(const char *s, const volatile uint8_t *enc, size_t len) {
+    if (!s) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (!s[i] || ((uint8_t)s[i] ^ 0x5au) != enc[i]) return 0;
+    }
+    return s[len] == '\0';
+}
+static void decode_xor(const volatile uint8_t *enc, size_t len, char *out) {
+    for (size_t i = 0; i < len; ++i) out[i] = (char)(enc[i] ^ 0x5au);
+    out[len] = '\0';
+}
 static int public_library(const char *s) {
-    return s && (!strcmp(s, "libc.so") || !strcmp(s, "libm.so") || !strcmp(s, "libdl.so") ||
-                 !strcmp(s, "liblog.so") || !strcmp(s, "libz.so"));
+    static const volatile uint8_t kLibc[]   = {0x36,0x33,0x38,0x39,0x74,0x29,0x35};
+    static const volatile uint8_t kLibm[]   = {0x36,0x33,0x38,0x37,0x74,0x29,0x35};
+    static const volatile uint8_t kLibdl[]  = {0x36,0x33,0x38,0x3e,0x36,0x74,0x29,0x35};
+    static const volatile uint8_t kLiblog[] = {0x36,0x33,0x38,0x36,0x35,0x3d,0x74,0x29,0x35};
+    static const volatile uint8_t kLibz[]   = {0x36,0x33,0x38,0x20,0x74,0x29,0x35};
+    return eq_xor(s, kLibc, sizeof(kLibc)) || eq_xor(s, kLibm, sizeof(kLibm)) ||
+           eq_xor(s, kLibdl, sizeof(kLibdl)) || eq_xor(s, kLiblog, sizeof(kLiblog)) ||
+           eq_xor(s, kLibz, sizeof(kLibz));
 }
 static int executable(const Content *c, uint64_t addr) {
     const Segment *s = segment(c, addr, 4, 0);
@@ -134,7 +156,9 @@ static int executable(const Content *c, uint64_t addr) {
 }
 
 static int tables(Content *c) {
-    if (c->size < 64 || c->size > NMMP_LOADER_LIMIT || memcmp(c->data, "PRVIMG01", 8) ||
+    if (c->size < 64 || c->size > NMMP_LOADER_LIMIT ||
+        (nmmp_u32(c->data) ^ UINT32_C(0x5a5a5a5a)) != UINT32_C(0x130c080a) ||
+        (nmmp_u32(c->data + 4) ^ UINT32_C(0x5a5a5a5a)) != UINT32_C(0x6b6a1d17) ||
         nmmp_u32(c->data + 8) != 1 || nmmp_u32(c->data + 12) != (3U << 16 | 183U) ||
         nmmp_u32(c->data + 16)) return 0;
     c->nseg = nmmp_u32(c->data + 20);
@@ -220,7 +244,15 @@ static int program_headers(Content *c) {
             case 6:
                 if (++phdrs != 1 || addr != b->addr || filesz != b->size) return 0;
                 break;
-            case 4: case 0x6474e550:
+            case 4:
+                if (filesz && !at(c, addr, filesz)) return 0;
+                if (filesz && c->note_range_count < 8u) {
+                    c->note_ranges[c->note_range_count][0] = addr;
+                    c->note_ranges[c->note_range_count][1] = filesz;
+                    ++c->note_range_count;
+                }
+                break;
+            case 0x6474e550:
                 if (filesz && !at(c, addr, filesz)) return 0;
                 break;
             case 0x6474e551: if (flags & 1) return 0; break;
@@ -294,6 +326,7 @@ static int dynamic_table(Content *c) {
     const uint8_t *hash = at(c, d->hash, 8);
     if (!hash || !nmmp_u32(hash) || nmmp_u32(hash) > MAX_SYMBOLS || nmmp_u32(hash + 4) != c->nsym) return 0;
     uint32_t words = nmmp_u32(hash) + c->nsym;
+    c->hash_size = 8u + (uint64_t)words * 4u;
     hash = at(c, d->hash + 8, (uint64_t)words * 4);
     if (!hash) return 0;
     for (uint32_t i = 0; i < words; ++i) if (nmmp_u32(hash + i * 4) >= c->nsym) return 0;
@@ -368,6 +401,8 @@ static int versions(Content *c) {
     }
     for (unsigned i = 0; i < nranges; ++i) for (unsigned j = 0; j < i; ++j)
         if (overlap(ranges[i][0], ranges[i][1], ranges[j][0], ranges[j][1])) return 0;
+    c->ver_range_count = nranges;
+    memcpy(c->ver_ranges, ranges, nranges * sizeof(ranges[0]));
     return 1;
 }
 
@@ -398,16 +433,71 @@ static int symbols(Content *c) {
             if (ver > 1 && strcmp(string_at(c, nmmp_u32(m + 4)), string_at(c, c->version_providers[ver]))) return 0;
         }
     }
+    static const volatile uint8_t kBootstrapSym[] = {
+            0x28,0x2f,0x34,0x2e,0x33,0x37,0x3f,0x05,0x33,0x34,0x34,0x3f,0x28,0x05,0x38,0x35,
+            0x35,0x2e,0x29,0x2e,0x28,0x3b,0x2a,0x05,0x2c,0x6b
+    };
     const uint8_t *entry = syms + c->entry * 24;
     return imports == c->nimport && entry[4] == 18 && entry[5] == 0 && (entry[6] || entry[7]) &&
-           !strcmp(string_at(c, nmmp_u32(entry)), "runtime_inner_bootstrap_v1") &&
+           eq_xor(string_at(c, nmmp_u32(entry)), kBootstrapSym, sizeof(kBootstrapSym)) &&
            executable(c, nmmp_u64(entry + 8));
 }
 
 static uint32_t critical_import(const char *name) {
-    static const char *const names[] = {"open", "open64", "openat", "openat64"};
-    if (name) for (uint32_t i = 0; i < 4; ++i) if (!strcmp(name, names[i])) return i + 1;
+    /* XOR 0x5a: open, open64, openat, openat64, pthread_create, mprotect, mmap,
+       dlopen, dlsym, dl_iterate_phdr, __system_property_get, clock_gettime */
+    static const volatile uint8_t kCrit1[]  = {0x35,0x2a,0x3f,0x34};
+    static const volatile uint8_t kCrit2[]  = {0x35,0x2a,0x3f,0x34,0x6c,0x6e};
+    static const volatile uint8_t kCrit3[]  = {0x35,0x2a,0x3f,0x34,0x3b,0x2e};
+    static const volatile uint8_t kCrit4[]  = {0x35,0x2a,0x3f,0x34,0x3b,0x2e,0x6c,0x6e};
+    static const volatile uint8_t kCrit5[]  = {0x2a,0x2e,0x32,0x28,0x3f,0x3b,0x3e,0x05,0x39,0x28,0x3f,0x3b,0x2e,0x3f};
+    static const volatile uint8_t kCrit6[]  = {0x37,0x2a,0x28,0x35,0x2e,0x3f,0x39,0x2e};
+    static const volatile uint8_t kCrit7[]  = {0x37,0x37,0x3b,0x2a};
+    static const volatile uint8_t kCrit8[]  = {0x3e,0x36,0x35,0x2a,0x3f,0x34};
+    static const volatile uint8_t kCrit9[]  = {0x3e,0x36,0x29,0x23,0x37};
+    static const volatile uint8_t kCrit10[] = {0x3e,0x36,0x05,0x33,0x2e,0x3f,0x28,0x3b,0x2e,0x3f,0x05,0x2a,0x32,0x3e,0x28};
+    static const volatile uint8_t kCrit11[] = {0x05,0x05,0x29,0x23,0x29,0x2e,0x3f,0x37,0x05,0x2a,0x28,0x35,0x2a,0x3f,0x28,0x2e,0x23,0x05,0x3d,0x3f,0x2e};
+    static const volatile uint8_t kCrit12[] = {0x39,0x36,0x35,0x39,0x31,0x05,0x3d,0x3f,0x2e,0x2e,0x33,0x37,0x3f};
+    static const struct { const volatile uint8_t *bytes; size_t len; } kCrits[] = {
+        {kCrit1, sizeof(kCrit1)}, {kCrit2, sizeof(kCrit2)},
+        {kCrit3, sizeof(kCrit3)}, {kCrit4, sizeof(kCrit4)},
+        {kCrit5, sizeof(kCrit5)}, {kCrit6, sizeof(kCrit6)},
+        {kCrit7, sizeof(kCrit7)}, {kCrit8, sizeof(kCrit8)},
+        {kCrit9, sizeof(kCrit9)}, {kCrit10, sizeof(kCrit10)},
+        {kCrit11, sizeof(kCrit11)}, {kCrit12, sizeof(kCrit12)}
+    };
+    if (!name) return 0;
+    for (uint32_t i = 0; i < (uint32_t)(sizeof(kCrits) / sizeof(kCrits[0])); ++i) {
+        if (eq_xor(name, kCrits[i].bytes, kCrits[i].len)) return i + 1u;
+    }
     return 0;
+}
+
+static void wipe_mapped_metadata_range(const Content *c, const NmmpModule *m,
+                                       uint64_t vaddr, uint64_t size) {
+    if (!size) return;
+    const Segment *s = segment(c, vaddr, size, 1);
+    /* Only wipe non-executable segments so authenticated code shards stay intact. */
+    if (!s || (s->flags & 1)) return;
+    volatile uint8_t *dst = (volatile uint8_t *)(m->bias + vaddr);
+    for (uint64_t i = 0; i < size; ++i) dst[i] = 0;
+}
+
+static void wipe_mapped_elf_metadata(const Content *c, const NmmpModule *m) {
+    /* Erase ELF64 header at vaddr 0 (non-exec PF_R segment on Android lld). */
+    wipe_mapped_metadata_range(c, m, 0, 64u);
+    for (uint32_t i = 0; i < c->nblock; ++i) {
+        wipe_mapped_metadata_range(c, m, c->blocks[i].addr, c->blocks[i].size);
+    }
+    wipe_mapped_metadata_range(c, m, c->dynamic.symbols, (uint64_t)c->nsym * 24u);
+    wipe_mapped_metadata_range(c, m, c->dynamic.strings, c->dynamic.strsz);
+    wipe_mapped_metadata_range(c, m, c->dynamic.hash, c->hash_size);
+    for (unsigned i = 0; i < c->ver_range_count; ++i) {
+        wipe_mapped_metadata_range(c, m, c->ver_ranges[i][0], c->ver_ranges[i][1]);
+    }
+    for (unsigned i = 0; i < c->note_range_count; ++i) {
+        wipe_mapped_metadata_range(c, m, c->note_ranges[i][0], c->note_ranges[i][1]);
+    }
 }
 
 static int relocation_table(Content *c, uint64_t addr, uint64_t size, NmmpModule *m, const uintptr_t *resolved) {
@@ -531,18 +621,25 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
     }
     m->segment_count = c.nseg;
     /* Cache canonical path/stat per public dependency (max 5) on heap to avoid large stack frames and O(imports) syscalls. */
+    static const volatile uint8_t kSysLib64Fmt[] = {
+            0x75,0x29,0x23,0x29,0x2e,0x3f,0x37,0x75,0x36,0x33,0x38,0x6c,0x6e,0x75,0x7f,0x29
+    };
+    char libFmt[sizeof(kSysLib64Fmt) + 1];
+    decode_xor(kSysLib64Fmt, sizeof(kSysLib64Fmt), libFmt);
     for (uint32_t i = 0; i < c.dynamic.needed_count; ++i) {
         char path[64];
-        snprintf(path, sizeof(path), "/system/lib64/%s", string_at(&c, c.dynamic.needed[i]));
+        snprintf(path, sizeof(path), libFmt, string_at(&c, c.dynamic.needed[i]));
         void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) goto failed;
+        if (!handle) { memset(libFmt, 0, sizeof(libFmt)); memset(path, 0, sizeof(path)); goto failed; }
         m->dependencies[m->dependency_count++] = handle;
         dep_cache->verified_fname[i][0] = '\0';
         if (realpath(path, dep_cache->expected_path[i]) && !stat(path, &dep_cache->expected_stat[i])
                 && S_ISREG(dep_cache->expected_stat[i].st_mode)) {
             dep_cache->identity_ready[i] = 1;
         }
+        memset(path, 0, sizeof(path));
     }
+    memset(libFmt, 0, sizeof(libFmt));
     const uint8_t *syms = at(&c, c.dynamic.symbols, c.nsym * 24);
     for (uint32_t i = 1; i < c.nsym; ++i) {
         const uint8_t *s = syms + i * 24;
@@ -604,6 +701,9 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         const Segment *s = &c.segments[i];
         if (s->flags & 1) __builtin___clear_cache((char *)(m->bias + s->addr), (char *)(m->bias + s->addr + s->memsz));
     }
+    /* Erase ELF dynamic metadata (PHDR/DYNAMIC/RELA/JMPREL/.dynsym/.dynstr/.hash/versions)
+       in mapped non-executable pages before mprotect seals them PROT_READ. */
+    wipe_mapped_elf_metadata(&c, m);
     /* Apply final page protections (including RELRO), coalescing contiguous equal-prot runs. */
     for (uint64_t addr = c.low; addr < c.high;) {
         int flags = page_flags(&c, addr);

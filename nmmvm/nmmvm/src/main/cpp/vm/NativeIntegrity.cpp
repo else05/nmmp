@@ -12,15 +12,15 @@
 #include <cstdlib>
 
 namespace {
-static const size_t kReadBufferBytes = 64u * 1024u;
+static const size_t kReadBufferBytes = 16u * 1024u;
 
 static NmmpNativeIntegrityResult verifyExecutableSegments(const NmmpImageSegment *segments, size_t count,
         uint32_t firstShard, uint32_t shardCount) {
     if (!segments || !count || count > NMMP_PRIVATE_MAX_SEGMENTS
             || firstShard >= NMMP_EXECUTABLE_SHARD_COUNT || !shardCount
             || shardCount > NMMP_EXECUTABLE_SHARD_COUNT - firstShard) return NMMP_NATIVE_UNAVAILABLE;
-    auto *buffer = static_cast<uint8_t *>(std::malloc(kReadBufferBytes));
-    if (!buffer) return NMMP_NATIVE_UNAVAILABLE;
+    uint8_t buffer[kReadBufferBytes];
+    const long selfPid = nmmpGetSelfPid();
     size_t checked = 0, total = 0;
     for (size_t i = 0; i < count; ++i) {
         const NmmpImageSegment &segment = segments[i];
@@ -29,14 +29,12 @@ static NmmpNativeIntegrityResult verifyExecutableSegments(const NmmpImageSegment
                 || !segment.file_size || segment.file_size > segment.memory_size
                 || segment.file_size > NMMP_PRIVATE_MAX_IMAGE_BYTES - total
                 || segment.memory_size > UINTPTR_MAX - segment.start) {
-            std::free(buffer);
             return NMMP_NATIVE_UNAVAILABLE;
         }
         total += segment.file_size;
         for (uint32_t shard = firstShard; shard < firstShard + shardCount; ++shard) {
             size_t shardOffset, shardLength;
             if (!nmmpExecutableShardRange(segment.file_size, shard, &shardOffset, &shardLength)) {
-                std::free(buffer);
                 return NMMP_NATIVE_UNAVAILABLE;
             }
             NmmpSha256Context hash;
@@ -48,10 +46,9 @@ static NmmpNativeIntegrityResult verifyExecutableSegments(const NmmpImageSegment
                 const size_t size = remaining < kReadBufferBytes ? remaining : kReadBufferBytes;
                 struct iovec local = {buffer, size};
                 struct iovec remote = {reinterpret_cast<void *>(segment.start + shardOffset + scanned), size};
-                const ssize_t result = nmmpReadSelfMemory(&local, &remote);
+                const ssize_t result = nmmpReadSelfMemoryPid(selfPid, &local, &remote);
                 if (result < 0 && errno == EINTR && ++interruptions <= 64) continue;
                 if (result <= 0 || static_cast<size_t>(result) > size) {
-                    std::free(buffer);
                     return NMMP_NATIVE_UNAVAILABLE;
                 }
                 nmmpSha256Update(&hash, buffer, static_cast<size_t>(result));
@@ -64,13 +61,11 @@ static NmmpNativeIntegrityResult verifyExecutableSegments(const NmmpImageSegment
             NMMP_CHECK_LOG("native_segment_index=%zu shard=%u executable_bytes=%zu status=%s",
                            i, shard, shardLength, difference ? "MISMATCH" : "PASS");
             if (difference) {
-                std::free(buffer);
                 return NMMP_NATIVE_MISMATCH;
             }
         }
         ++checked;
     }
-    std::free(buffer);
     return checked ? NMMP_NATIVE_MATCH : NMMP_NATIVE_UNAVAILABLE;
 }
 
@@ -100,16 +95,17 @@ NmmpNativeIntegrityResult nmmpVerifyExecutableSegmentsShard(
 NmmpNativeIntegrityResult nmmpVerifyImportSlots(const NmmpImportSlot *slots, size_t count) {
     if (count > NMMP_PRIVATE_MAX_IMPORT_SLOTS || (count && !slots)) return NMMP_NATIVE_UNAVAILABLE;
     if (!count) return NMMP_NATIVE_NOT_APPLICABLE;
+    const long selfPid = nmmpGetSelfPid();
     for (size_t i = 0; i < count; ++i) {
         const NmmpImportSlot &slot = slots[i];
-        if (slot.reserved || slot.symbol_id < 1 || slot.symbol_id > 6 || (slot.address & (sizeof(uintptr_t) - 1))
+        if (slot.reserved || slot.symbol_id < 1 || slot.symbol_id > NMMP_MAX_CRITICAL_IMPORT_ID || (slot.address & (sizeof(uintptr_t) - 1))
                 || slot.address > UINTPTR_MAX - sizeof(uintptr_t)) return NMMP_NATIVE_UNAVAILABLE;
         uintptr_t actual;
         struct iovec local = {&actual, sizeof(actual)};
         struct iovec remote = {reinterpret_cast<void *>(slot.address), sizeof(actual)};
         ssize_t result;
         unsigned interruptions = 0;
-        do { result = nmmpReadSelfMemory(&local, &remote); }
+        do { result = nmmpReadSelfMemoryPid(selfPid, &local, &remote); }
         while (result < 0 && errno == EINTR && ++interruptions <= 64);
         if (result != sizeof(actual)) return NMMP_NATIVE_UNAVAILABLE;
         NMMP_CHECK_LOG("native_import_index=%zu symbol_id=%u status=%s", i, slot.symbol_id, actual == slot.expected ? "PASS" : "MISMATCH");

@@ -5,6 +5,7 @@
 
 #define NMMP_PRIVATE_MAX_SEGMENTS 16u
 #define NMMP_PRIVATE_MAX_IMPORT_SLOTS 64u
+#define NMMP_MAX_CRITICAL_IMPORT_ID 12u
 #define NMMP_PRIVATE_MAX_IMAGE_BYTES (64u * 1024u * 1024u)
 #define NMMP_EXECUTABLE_SHARD_COUNT 3u
 /* ELF PF_* bits, deliberately distinct from ProcessMaps permission bits. */
@@ -22,7 +23,7 @@ typedef struct {
 typedef struct {
     uintptr_t address;
     uintptr_t expected;
-    uint32_t symbol_id; /* 1=open, 2=open64, 3=openat, 4=openat64; outer: 5=mmap, 6=mprotect */
+    uint32_t symbol_id; /* inner: 1..4=open*, 5=pthread_create, 6=mprotect, 7=mmap, 8=dlopen, 9=dlsym, 10=dl_iterate_phdr, 11=__system_property_get, 12=clock_gettime; outer: 1..4=open*, 5=mmap, 6=mprotect */
     uint32_t reserved;
 } NmmpImportSlot;
 

@@ -191,11 +191,25 @@ NmmpAddressInfo inspectMapping(const NmmpMapsSnapshot *maps,
                     : !std::strcmp(base, "libart.so") ? NMMP_OWNER_ART
                     : (!std::strcmp(base, "linker64") || !std::strcmp(base, "linker")) ? NMMP_OWNER_LINKER
                     : NMMP_OWNER_SYSTEM;
-        } else if (outer && prefix(outer->name, "/data/app/")) {
-            const char *end = std::strchr(outer->name + 10, '/');
-            if (end && !std::strncmp(owner->name, outer->name, end - outer->name + 1)) result.owner = NMMP_OWNER_APP;
-            else if (ownAppDataDir(owner->name)) result.owner = NMMP_OWNER_APP;
-            else result.owner = NMMP_OWNER_OTHER;
+        } else if (outer) {
+            static const volatile uint8_t kDataApp[] = {
+                    0x75,0x3e,0x3b,0x2e,0x3b,0x75,0x3b,0x2a,0x2a,0x75
+            };
+            char appPfx[sizeof(kDataApp) + 1];
+            for (size_t i = 0; i < sizeof(kDataApp); ++i) appPfx[i] = static_cast<char>(kDataApp[i] ^ 0x5a);
+            appPfx[sizeof(kDataApp)] = '\0';
+            const bool isDataApp = prefix(outer->name, appPfx);
+            std::memset(appPfx, 0, sizeof(appPfx));
+            if (isDataApp) {
+                const char *end = std::strchr(outer->name + 10, '/');
+                if (end && !std::strncmp(owner->name, outer->name, end - outer->name + 1)) result.owner = NMMP_OWNER_APP;
+                else if (ownAppDataDir(owner->name)) result.owner = NMMP_OWNER_APP;
+                else result.owner = NMMP_OWNER_OTHER;
+            } else if (ownAppDataDir(owner->name)) {
+                result.owner = NMMP_OWNER_APP;
+            } else {
+                result.owner = NMMP_OWNER_OTHER;
+            }
         } else if (ownAppDataDir(owner->name)) {
             result.owner = NMMP_OWNER_APP;
         } else {

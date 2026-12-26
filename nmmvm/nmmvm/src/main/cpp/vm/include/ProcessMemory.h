@@ -6,11 +6,19 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-static inline ssize_t nmmpReadSelfMemory(struct iovec *local, struct iovec *remote) {
+static inline long nmmpGetSelfPid(void) {
 #if defined(__aarch64__)
-    register long pid __asm__("x0");
+    register long r0 __asm__("x0");
     register long pidNr __asm__("x8") = __NR_getpid;
-    __asm__ volatile("svc #0" : "=r"(pid) : "r"(pidNr) : "memory", "cc");
+    __asm__ volatile("svc #0" : "=r"(r0) : "r"(pidNr) : "memory", "cc");
+    return r0;
+#else
+    return (long)getpid();
+#endif
+}
+
+static inline ssize_t nmmpReadSelfMemoryPid(long pid, struct iovec *local, struct iovec *remote) {
+#if defined(__aarch64__)
     register long x0 __asm__("x0") = pid;
     register long x1 __asm__("x1") = (long)local;
     register long x2 __asm__("x2") = 1;
@@ -29,8 +37,12 @@ static inline ssize_t nmmpReadSelfMemory(struct iovec *local, struct iovec *remo
     }
     return (ssize_t)x0;
 #else
-    return (ssize_t)syscall(SYS_process_vm_readv, getpid(), local, 1, remote, 1, 0);
+    return (ssize_t)syscall(SYS_process_vm_readv, (pid_t)pid, local, 1, remote, 1, 0);
 #endif
+}
+
+static inline ssize_t nmmpReadSelfMemory(struct iovec *local, struct iovec *remote) {
+    return nmmpReadSelfMemoryPid(nmmpGetSelfPid(), local, remote);
 }
 
 #endif

@@ -1,6 +1,13 @@
 #include "Sha256.h"
 
 #include <cstring>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#ifndef HWCAP_SHA2
+#define HWCAP_SHA2 (1UL << 6)
+#endif
+#endif
 
 namespace {
 
@@ -40,7 +47,7 @@ static uint32_t loadBigEndian(const uint8_t *data) {
            | static_cast<uint32_t>(data[3]);
 }
 
-static void transform(NmmpSha256Context *context, const uint8_t block[64]) {
+static void transformSoftware(NmmpSha256Context *context, const uint8_t block[64]) {
     uint32_t words[64];
     for (size_t i = 0; i < 16; ++i) {
         words[i] = loadBigEndian(block + i * 4U);
@@ -91,6 +98,78 @@ static void transform(NmmpSha256Context *context, const uint8_t block[64]) {
     context->state[7] += h;
 }
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+__attribute__((target("crypto")))
+static void transformArm64Crypto(NmmpSha256Context *context, const uint8_t block[64]) {
+    uint32x4_t s0 = vld1q_u32(&context->state[0]);
+    uint32x4_t s1 = vld1q_u32(&context->state[4]);
+    const uint32x4_t orig0 = s0;
+    const uint32x4_t orig1 = s1;
+
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
+
+#define NMMP_SHA256_4ROUNDS(msg, kOff) do { \
+    const uint32x4_t _t = vaddq_u32((msg), vld1q_u32(&kRoundConstants[(kOff)])); \
+    const uint32x4_t _s0 = s0; \
+    s0 = vsha256hq_u32(s0, s1, _t); \
+    s1 = vsha256h2q_u32(s1, _s0, _t); \
+} while (0)
+
+#define NMMP_SHA256_SCHEDULE(a, b, c, d) do { \
+    (a) = vsha256su0q_u32((a), (b)); \
+    (a) = vsha256su1q_u32((a), (c), (d)); \
+} while (0)
+
+    NMMP_SHA256_4ROUNDS(m0, 0);  NMMP_SHA256_SCHEDULE(m0, m1, m2, m3);
+    NMMP_SHA256_4ROUNDS(m1, 4);  NMMP_SHA256_SCHEDULE(m1, m2, m3, m0);
+    NMMP_SHA256_4ROUNDS(m2, 8);  NMMP_SHA256_SCHEDULE(m2, m3, m0, m1);
+    NMMP_SHA256_4ROUNDS(m3, 12); NMMP_SHA256_SCHEDULE(m3, m0, m1, m2);
+
+    NMMP_SHA256_4ROUNDS(m0, 16); NMMP_SHA256_SCHEDULE(m0, m1, m2, m3);
+    NMMP_SHA256_4ROUNDS(m1, 20); NMMP_SHA256_SCHEDULE(m1, m2, m3, m0);
+    NMMP_SHA256_4ROUNDS(m2, 24); NMMP_SHA256_SCHEDULE(m2, m3, m0, m1);
+    NMMP_SHA256_4ROUNDS(m3, 28); NMMP_SHA256_SCHEDULE(m3, m0, m1, m2);
+
+    NMMP_SHA256_4ROUNDS(m0, 32); NMMP_SHA256_SCHEDULE(m0, m1, m2, m3);
+    NMMP_SHA256_4ROUNDS(m1, 36); NMMP_SHA256_SCHEDULE(m1, m2, m3, m0);
+    NMMP_SHA256_4ROUNDS(m2, 40); NMMP_SHA256_SCHEDULE(m2, m3, m0, m1);
+    NMMP_SHA256_4ROUNDS(m3, 44); NMMP_SHA256_SCHEDULE(m3, m0, m1, m2);
+
+    NMMP_SHA256_4ROUNDS(m0, 48);
+    NMMP_SHA256_4ROUNDS(m1, 52);
+    NMMP_SHA256_4ROUNDS(m2, 56);
+    NMMP_SHA256_4ROUNDS(m3, 60);
+
+#undef NMMP_SHA256_4ROUNDS
+#undef NMMP_SHA256_SCHEDULE
+
+    vst1q_u32(&context->state[0], vaddq_u32(s0, orig0));
+    vst1q_u32(&context->state[4], vaddq_u32(s1, orig1));
+}
+
+static bool useArm64HwSha2() {
+    static int cached = -1;
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val >= 0) return val != 0;
+    val = (getauxval(AT_HWCAP) & HWCAP_SHA2) ? 1 : 0;
+    __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
+    return val != 0;
+}
+#endif
+
+static void transform(NmmpSha256Context *context, const uint8_t block[64]) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (useArm64HwSha2()) {
+        transformArm64Crypto(context, block);
+        return;
+    }
+#endif
+    transformSoftware(context, block);
+}
+
 static void finish(NmmpSha256Context *context, uint8_t digest[32]) {
     const uint64_t bitLength = context->totalSize * 8U;
     context->buffer[context->bufferSize++] = 0x80;
@@ -135,7 +214,10 @@ void nmmpSha256Init(NmmpSha256Context *context) {
 void nmmpSha256Update(NmmpSha256Context *context, const uint8_t *data, size_t size) {
     if (size == 0) return;
     context->totalSize += size;
-    while (size > 0) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const bool hwSha2 = useArm64HwSha2();
+#endif
+    if (context->bufferSize > 0) {
         const size_t available = sizeof(context->buffer) - context->bufferSize;
         const size_t count = size < available ? size : available;
         std::memcpy(context->buffer + context->bufferSize, data, count);
@@ -143,9 +225,28 @@ void nmmpSha256Update(NmmpSha256Context *context, const uint8_t *data, size_t si
         data += count;
         size -= count;
         if (context->bufferSize == sizeof(context->buffer)) {
-            transform(context, context->buffer);
+#if defined(__ANDROID__) && defined(__aarch64__)
+            if (hwSha2) transformArm64Crypto(context, context->buffer);
+            else transformSoftware(context, context->buffer);
+#else
+            transformSoftware(context, context->buffer);
+#endif
             context->bufferSize = 0;
         }
+    }
+    while (size >= sizeof(context->buffer)) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+        if (hwSha2) transformArm64Crypto(context, data);
+        else transformSoftware(context, data);
+#else
+        transformSoftware(context, data);
+#endif
+        data += sizeof(context->buffer);
+        size -= sizeof(context->buffer);
+    }
+    if (size > 0) {
+        std::memcpy(context->buffer, data, size);
+        context->bufferSize = size;
     }
 }
 

@@ -42,7 +42,7 @@ int runtime_inner_bootstrap_v1(JavaVM *vm, void *reserved, const NmmpHostV1 *hos
     if (!nmmpImageExecutable(host->segments, host->segment_count, entry)) return -1;
     for (size_t i = 0; i < host->import_slot_count; ++i) {
         const NmmpImportSlot *slot = host->import_slots + i;
-        if (slot->reserved || slot->symbol_id < 1 || slot->symbol_id > 4 || (slot->address & (sizeof(uintptr_t) - 1))) return -1;
+        if (slot->reserved || slot->symbol_id < 1 || slot->symbol_id > NMMP_MAX_CRITICAL_IMPORT_ID || (slot->address & (sizeof(uintptr_t) - 1))) return -1;
         int contained = 0;
         for (size_t s = 0; s < host->segment_count; ++s) {
             const NmmpImageSegment *segment = host->segments + s;

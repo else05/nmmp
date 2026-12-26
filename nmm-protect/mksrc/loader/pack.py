@@ -9,7 +9,6 @@ from pathlib import Path
 import re
 import struct
 import subprocess
-import zlib
 
 LIMIT = 64 * 1024 * 1024
 PUBLIC_LIBS = {'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libz.so'}
@@ -323,14 +322,75 @@ def c_array(name, data, qualifier='const'):
     return '%s unsigned char %s[%d] = {\n%s\n};\n' % (qualifier, name, len(data), ',\n'.join(rows))
 
 
+def lz4_compress_block(data):
+    """Pure-Python standard LZ4 raw block compressor (zero external deps)."""
+    n = len(data)
+    out = bytearray()
+    if n < 13:
+        out.append(n << 4)
+        out.extend(data)
+        return bytes(out)
+    table = [-1] * 65536
+    anchor = 0
+    ip = 0
+    mflimit = n - 12
+    matchlimit = n - 5
+    while ip <= mflimit:
+        seq = data[ip:ip + 4]
+        h = (struct.unpack_from('<I', data, ip)[0] * 2654435761) & 0xffffffff
+        slot = h >> 16
+        ref = table[slot]
+        table[slot] = ip
+        if ref < 0 or ip - ref > 65535 or data[ref:ref + 4] != seq:
+            ip += 1
+            continue
+        match_start = ip
+        ip += 4
+        ref_cur = ref + 4
+        while ip < matchlimit and data[ip] == data[ref_cur]:
+            ip += 1
+            ref_cur += 1
+        lit_len = match_start - anchor
+        ml_code = (ip - match_start) - 4
+        out.append((min(lit_len, 15) << 4) | min(ml_code, 15))
+        if lit_len >= 15:
+            rem = lit_len - 15
+            while rem >= 255:
+                out.append(255)
+                rem -= 255
+            out.append(rem)
+        out.extend(data[anchor:match_start])
+        offset = match_start - ref
+        out.append(offset & 0xff)
+        out.append((offset >> 8) & 0xff)
+        if ml_code >= 15:
+            rem = ml_code - 15
+            while rem >= 255:
+                out.append(255)
+                rem -= 255
+            out.append(rem)
+        anchor = ip
+    # Emit final literals sequence (no match offset)
+    lit_len = n - anchor
+    out.append(min(lit_len, 15) << 4)
+    if lit_len >= 15:
+        rem = lit_len - 15
+        while rem >= 255:
+            out.append(255)
+            rem -= 255
+        out.append(rem)
+    out.extend(data[anchor:])
+    return bytes(out)
+
+
 def seal(content, build_id, java='java', key=None, nonce=None):
     key = os.urandom(32) if key is None else key
     nonce = os.urandom(12) if nonce is None else nonce
     require(len(key) == 32 and len(nonce) == 12 and len(build_id) == 16, 'crypto lengths')
     require(64 <= len(content) <= LIMIT, 'decoded size limit')
-    compressed = zlib.compress(content, 9)
+    compressed = lz4_compress_block(content)
     require(len(compressed) <= LIMIT, 'compressed size limit')
-    header = struct.pack('<8s6I16sQQ12sI', b'PRVPKG01', 1, 1, 183, 1, 1, 80,
+    header = struct.pack('<8s6I16sQQ12sI', b'\x89NP\x1a\r\n2\x02', 1, 1, 183, 2, 1, 80,
                          build_id, len(compressed), len(content), nonce, 0)
     encrypted = subprocess.run([java, str(Path(__file__).with_name('Seal.java'))],
                                input=key + header + compressed, capture_output=True, check=True).stdout

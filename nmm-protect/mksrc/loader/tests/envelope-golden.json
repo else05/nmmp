@@ -5,6 +5,6 @@
   "build_id_hex": "000102030405060708090a0b0c0d0e0f",
   "decoded_bytes": 320,
   "decoded_sha256": "59ebf87b557a3508a4a0d091f30284e5d0a3df3b007ba95ac2c872e0d955038f",
-  "payload_bytes": 377,
-  "payload_sha256": "00a83aa30b9cc4f4624a2ac978702f5d4de1f88a8e6a9bd3a7c9d01e7ef6d77e"
+  "payload_bytes": 363,
+  "payload_sha256": "e7f99b1d25afe025e1b0610ebfdf5eee720dc5df1f10e901cd944b32f3684f36"
 }

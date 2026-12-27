@@ -27,13 +27,31 @@ public final class NativeProgram {
 
         public void writeHeader(Writer writer) throws IOException {
             writer.write("#ifndef NMMP_NATIVE_PROGRAM_CONFIG_H\n#define NMMP_NATIVE_PROGRAM_CONFIG_H\n"
-                    + "#include <stdint.h>\n#include \"NativeVm.h\"\n\n"
-                    + "static const uint8_t NMMP_ROOT_CODE[] = {\n");
-            writer.write(bytes(code));
-            writer.write("\n};\nstatic const NmmpNativeProgram NMMP_ROOT_PROGRAM = {\n");
-            writer.write(String.format(Locale.ROOT, "    NMMP_ROOT_CODE, %d, UINT64_C(0x%016x),\n    {%s}, UINT32_C(0x%08x)\n};\n#endif\n",
-                    code.length, key, bytes(opcodes), hash));
+                    + "#include <stdint.h>\n#include \"NativeVm.h\"\n\n");
+            writeDefinition(writer, "NMMP_ROOT");
+            writer.write("#endif\n");
         }
+
+        void writeDefinition(Writer writer, String prefix) throws IOException {
+            writer.write("static const uint8_t " + prefix + "_CODE[] = {\n");
+            writer.write(bytes(code));
+            writer.write("\n};\nstatic const NmmpNativeProgram " + prefix + "_PROGRAM = {\n");
+            writer.write(String.format(Locale.ROOT, "    %s_CODE, %d, UINT64_C(0x%016x),\n    {%s}, UINT32_C(0x%08x)\n};\n",
+                    prefix, code.length, key, bytes(opcodes), hash));
+        }
+    }
+
+    public static void writeConfigHeader(Writer writer, long buildId) throws IOException {
+        writer.write("#ifndef NMMP_NATIVE_PROGRAM_CONFIG_H\n#define NMMP_NATIVE_PROGRAM_CONFIG_H\n"
+                + "#include <stdint.h>\n#include \"NativeVm.h\"\n\n");
+        root(buildId).writeDefinition(writer, "NMMP_ROOT");
+        writer.write("\n");
+        policy(buildId).writeDefinition(writer, "NMMP_POLICY");
+        writer.write("#endif\n");
+    }
+
+    public interface HostHandler {
+        long call(int slot, long a, long b);
     }
 
     public static final class Result {
@@ -52,6 +70,108 @@ public final class NativeProgram {
     }
 
     public static Program root(long buildId) { return root(buildId, GeneratorRandom.create("native-root", buildId)); }
+
+    public static Program policy(long buildId) { return policy(buildId, GeneratorRandom.create("native-policy", buildId)); }
+
+    /**
+     * Polymorphic policy/poison decision program.
+     * Inputs: [0]=buildId, [1]=poisonPad, [2]=nonce.
+     * Host slots:
+     *   slot 0: guard status probe -> (guardDelta ^ salt ^ mix)
+     *   slot 1: decision status probe -> (decisionDelta ^ salt ^ mix)
+     * Clean output equals poisonPad; any non-zero delta yields a non-zero scramble (value ^ poisonPad != 0).
+     */
+    static Program policy(long buildId, Random random) {
+        byte[] opcodes = randomOpcodes(random);
+        int[] registers = randomRegisters(random, 10);
+        final int rBuild = registers[0], rExpBuild = registers[1];
+        final int rSalt = registers[2], rMix = registers[3];
+        final int rRet0 = registers[4], rRet1 = registers[5];
+        final int rComb = registers[6], rZero = registers[7];
+        final int rPad = registers[8], rTmp = registers[9];
+        final int firstSlot = random.nextBoolean() ? 0 : 1;
+        final int secondSlot = 1 - firstSlot;
+        final long salt0 = random.nextLong(), mix0 = random.nextLong();
+        final long salt1 = random.nextLong(), mix1 = random.nextLong();
+        final long oddMul = random.nextLong() | 1L;
+        long tag = random.nextLong();
+        if (tag == 0L) tag = 0x9e3779b97f4a7c15L;
+        final long nonZeroTag = tag;
+        final boolean reverseBuildLoad = random.nextBoolean();
+
+        int[] order = {0, 1, 2, 3, 4};
+        shuffle(order, random);
+        // Block sizes: 0=build check(5), 1=host calls+branch(15), 2=clean(3), 3=poison(12), 4=fail(1)
+        int[] size = {5, 15, 3, 12, 1};
+        int[] offset = new int[5];
+        int position = 1;
+        for (int block : order) {
+            offset[block] = position;
+            position += size[block];
+        }
+        List<Instruction> instructions = new java.util.ArrayList<>();
+        instructions.add(new Instruction(JMP, 0, 0, 0, 0, offset[0]));
+        for (int block : order) {
+            if (block == 0) {
+                emitEqualityCheck(instructions, rBuild, rExpBuild, 0, buildId,
+                        offset[4], offset[1], reverseBuildLoad);
+            } else if (block == 1) {
+                instructions.add(new Instruction(CONST, rSalt, 0, 0, salt0, 0));
+                instructions.add(new Instruction(CONST, rMix, 0, 0, mix0, 0));
+                instructions.add(new Instruction(CALL_HOST, rRet0, rSalt, rMix, 0, firstSlot));
+                instructions.add(new Instruction(XOR, rRet0, rRet0, rSalt, 0, 0));
+                instructions.add(new Instruction(XOR, rRet0, rRet0, rMix, 0, 0));
+                instructions.add(new Instruction(CONST, rSalt, 0, 0, salt1, 0));
+                instructions.add(new Instruction(CONST, rMix, 0, 0, mix1, 0));
+                instructions.add(new Instruction(CALL_HOST, rRet1, rSalt, rMix, 0, secondSlot));
+                instructions.add(new Instruction(XOR, rRet1, rRet1, rSalt, 0, 0));
+                instructions.add(new Instruction(XOR, rRet1, rRet1, rMix, 0, 0));
+                instructions.add(new Instruction(OR, rComb, rRet0, rRet1, 0, 0));
+                instructions.add(new Instruction(CONST, rZero, 0, 0, 0, 0));
+                instructions.add(new Instruction(JULT, 0, rZero, rComb, 0, offset[3]));
+                instructions.add(new Instruction(JMP, 0, 0, 0, 0, offset[2]));
+                instructions.add(new Instruction(RETURN, 0, 0, 0, 0, 0));
+            } else if (block == 2) {
+                instructions.add(new Instruction(LOAD_INPUT, VALUE_REGISTER, 1, 0, 0, 0));
+                instructions.add(new Instruction(CONST, STATUS_REGISTER, 0, 0, SUCCESS_STATUS, 0));
+                instructions.add(new Instruction(RETURN, 0, 0, 0, 0, 0));
+            } else if (block == 3) {
+                final int applyXorPc = offset[3] + 9;
+                instructions.add(new Instruction(LOAD_INPUT, rPad, 1, 0, 0, 0));
+                instructions.add(new Instruction(LOAD_INPUT, rTmp, 2, 0, 0, 0));
+                instructions.add(new Instruction(CONST, rSalt, 0, 0, oddMul, 0));
+                instructions.add(new Instruction(MUL, rMix, rComb, rSalt, 0, 0));
+                instructions.add(new Instruction(XOR, rTmp, rTmp, rMix, 0, 0));
+                instructions.add(new Instruction(CONST, rSalt, 0, 0, nonZeroTag, 0));
+                instructions.add(new Instruction(XOR, rTmp, rTmp, rSalt, 0, 0));
+                instructions.add(new Instruction(JULT, 0, rZero, rTmp, 0, applyXorPc));
+                instructions.add(new Instruction(MOV, rTmp, rSalt, 0, 0, 0));
+                instructions.add(new Instruction(XOR, VALUE_REGISTER, rPad, rTmp, 0, 0));
+                instructions.add(new Instruction(CONST, STATUS_REGISTER, 0, 0, SUCCESS_STATUS, 0));
+                instructions.add(new Instruction(RETURN, 0, 0, 0, 0, 0));
+            } else {
+                instructions.add(new Instruction(RETURN, 0, 0, 0, 0, 0));
+            }
+        }
+        Program program = assemble(instructions, random.nextLong(), opcodes);
+        final long testPad = 0x517cc1b727220a95L;
+        final long testNonce = 0x123456789abcdef0L;
+        Result clean = run(program, new long[]{buildId, testPad, testNonce}, 2, (slot, a, b) -> a ^ b);
+        Result dirty0 = run(program, new long[]{buildId, testPad, testNonce}, 2,
+                (slot, a, b) -> (a ^ b) ^ (slot == 0 ? 1L : 0L));
+        Result dirty1 = run(program, new long[]{buildId, testPad, testNonce}, 2,
+                (slot, a, b) -> (a ^ b) ^ (slot == 1 ? 0x10L : 0L));
+        Result patchedZero = run(program, new long[]{buildId, testPad, testNonce}, 2, (slot, a, b) -> 0L);
+        if (!clean.success || clean.value != testPad
+                || !dirty0.success || (dirty0.value ^ testPad) == 0L
+                || !dirty1.success || (dirty1.value ^ testPad) == 0L
+                || !patchedZero.success || (patchedZero.value ^ testPad) == 0L
+                || run(program, new long[]{buildId ^ 1L, testPad, testNonce}, 2, (slot, a, b) -> a ^ b).success
+                || run(program, new long[]{buildId, testPad, testNonce}).success) {
+            throw new IllegalStateException("Native policy program failed reference verification");
+        }
+        return program;
+    }
 
     static Program root(long buildId, Random random) {
         byte[] opcodes = randomOpcodes(random);
@@ -178,8 +298,13 @@ public final class NativeProgram {
     }
 
     public static Result run(Program program, long[] inputs) {
+        return run(program, inputs, 0, null);
+    }
+
+    public static Result run(Program program, long[] inputs, int hostCount, HostHandler host) {
         Result failure = new Result(false, 0);
         if (program == null || inputs == null || inputs.length > REGISTERS
+                || hostCount < 0 || hostCount > MAX_HOSTS || (hostCount > 0 && host == null)
                 || program.code.length == 0 || program.code.length % INSTRUCTION_BYTES != 0
                 || program.code.length / INSTRUCTION_BYTES > MAX_INSTRUCTIONS
                 || program.opcodes.length != OP_COUNT || MethodCodec.hash(program.code) != program.hash) return failure;
@@ -197,7 +322,7 @@ public final class NativeProgram {
             // Validate even unreachable instructions, without retaining decoded instructions.
             for (int pc = 0; pc < count; ++pc) {
                 decode(program, pc, instruction);
-                if (!valid(instruction, semantics[instruction[OFFSET_OP] & 255], count, inputs.length)) return failure;
+                if (!valid(instruction, semantics[instruction[OFFSET_OP] & 255], count, inputs.length, hostCount)) return failure;
             }
             int pc = 0;
             for (int steps = 0; steps < MAX_STEPS; ++steps) {
@@ -223,6 +348,7 @@ public final class NativeProgram {
                         break;
                     case JULT: if (Long.compareUnsigned(registers[a], registers[b]) < 0) next = target(instruction); break;
                     case JMP: next = target(instruction); break;
+                    case CALL_HOST: registers[dst] = host.call(target(instruction), registers[a], registers[b]); break;
                     case RETURN: return new Result(registers[STATUS_REGISTER] == SUCCESS_STATUS, registers[VALUE_REGISTER]);
                     default: return failure;
                 }
@@ -235,7 +361,7 @@ public final class NativeProgram {
         }
     }
 
-    private static boolean valid(byte[] i, int op, int count, int inputs) {
+    private static boolean valid(byte[] i, int op, int count, int inputs, int hostCount) {
         int mask = NativeFormats.usedFields(op);
         if (mask < 0 || i[OFFSET_RESERVED] != 0 || i[OFFSET_RESERVED + 1] != 0) return false;
         int dst = i[OFFSET_DST] & 255, a = i[OFFSET_A] & 255, b = i[OFFSET_B] & 255;
@@ -243,7 +369,8 @@ public final class NativeProgram {
         if ((mask & USES_A) == 0 ? a != 0 : a >= (op == LOAD_INPUT ? inputs : REGISTERS)) return false;
         if ((mask & USES_B) == 0 ? b != 0 : b >= REGISTERS) return false;
         if ((mask & USES_IMM) == 0 && immediate(i) != 0) return false;
-        return (mask & USES_TARGET) == 0 ? target(i) == 0 : target(i) < count;
+        if ((mask & USES_TARGET) == 0) return target(i) == 0;
+        return op == CALL_HOST ? target(i) < hostCount : target(i) < count;
     }
 
     private static long immediate(byte[] bytes) {

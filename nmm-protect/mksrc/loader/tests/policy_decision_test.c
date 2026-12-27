@@ -66,5 +66,21 @@ int main(void) {
           && decision.reasons == NMMP_REASON_ENVIRONMENT);
     check(!nmmpProtectionAllowState(NMMP_POLICY_ENFORCE, decision.state));
     check(!nmmpProtectionAllowState(NMMP_POLICY_ENFORCE, NMMP_PROTECTION_SUSPICIOUS));
+
+    /* Relative syscall timing ratio evaluator: 3-batch min prevents jitter false positives. */
+    const uint64_t cleanStatus[3] = {500000, 600000, 550000};
+    const uint64_t cleanCpu[3] = {450000, 500000, 480000};
+    check(nmmpEvaluateSyscallTimingRatio(cleanStatus, cleanCpu, false) == 0u);
+    const uint64_t jitterStatus[3] = {50000000, 600000, 550000};
+    check(nmmpEvaluateSyscallTimingRatio(jitterStatus, cleanCpu, false) == 0u);
+    const uint64_t hookedStatus[3] = {10000000, 12000000, 9000000};
+    const uint64_t fastCpu[3] = {500000, 500000, 500000};
+    check(nmmpEvaluateSyscallTimingRatio(hookedStatus, fastCpu, false) == 1u);
+    const uint64_t midStatus[3] = {5000000, 5000000, 5000000};
+    check(nmmpEvaluateSyscallTimingRatio(midStatus, fastCpu, false) == 0u);
+    check(nmmpEvaluateSyscallTimingRatio(midStatus, fastCpu, true) == 1u);
+    const uint64_t zeroClock[3] = {0, 0, 0};
+    check(nmmpEvaluateSyscallTimingRatio(zeroClock, fastCpu, false) == 3u);
+    check(nmmpEvaluateSyscallTimingRatio(hookedStatus, zeroClock, false) == 3u);
     return 0;
 }

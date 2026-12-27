@@ -295,6 +295,9 @@ static inline uint64_t nmmp_outer_pre_unpack_guard(void) {
 }
 
 #else
+static inline int nmmp_outer_check_tracer(void) { return 0; }
+static inline int nmmp_outer_check_maps(void) { return 0; }
+static inline int nmmp_outer_check_ida_port(void) { return 0; }
 static inline uint64_t nmmp_outer_pre_unpack_guard(void) { return NMMP_OUTER_GUARD_PASS_TOKEN; }
 #endif
 

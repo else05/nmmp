@@ -13,17 +13,16 @@
 extern "C" __attribute__((weak)) uint64_t nmmpProtectionPoisonMask(void);
 
 namespace {
-constexpr uint32_t HEADER = 64, RECORD = 56, ROW_COUNT = 64, MAP_BYTES = ROW_COUNT * 256;
+constexpr uint32_t HEADER = 64, RECORD = 48, ROW_COUNT = 64, MAP_BYTES = ROW_COUNT * 256;
 constexpr uint64_t ROOT_PAD_COOKIE = UINT64_C(0x5c3e91a7b428d6f1);
 struct Context {
     uint64_t maskedRoot, rootPad;
     const uint8_t *blob;
-    uint32_t size, count, records, map, boundaryBytes, data;
+    uint32_t size, count, records, map, data;
     uint8_t rows[MAP_BYTES];
-    // Decoded boundary nibbles follow this fixed context. No instruction bytes.
 };
 struct Record {
-    uint32_t id, regs, ins, code, codeBytes, tries, triesBytes, boundary, boundaryBytes, row;
+    uint32_t id, regs, ins, code, codeBytes, tries, triesBytes, row;
     uint64_t tag, seed;
 };
 static uint32_t u32(const uint8_t *p) {
@@ -75,21 +74,19 @@ static bool record(const Context *c, uint32_t token, uint32_t offset, Record *r)
     uint8_t bytes[RECORD];
     uint64_t root = unmaskRoot(c);
     decode(bytes, c->blob + offset, RECORD, root, token, NMMP_READER_RECORD);
-    bool valid = u32(bytes + 48) == 4 && vmCodecHash(bytes, 52) == u32(bytes + 52);
+    bool valid = u32(bytes + 40) == 5 && vmCodecHash(bytes, 44) == u32(bytes + 44);
     if (valid) {
         r->id = u32(bytes); r->tag = u64(bytes + 4);
         r->regs = u32(bytes + 12); r->ins = u32(bytes + 16);
         r->code = u32(bytes + 20); r->codeBytes = u32(bytes + 24);
         r->tries = u32(bytes + 28); r->triesBytes = u32(bytes + 32);
-        r->boundary = u32(bytes + 36); r->boundaryBytes = u32(bytes + 40); r->row = u32(bytes + 44);
+        r->row = u32(bytes + 36);
         r->seed = mix(root ^ (uint64_t(r->id) * UINT64_C(0x9e3779b97f4a7c15))
                 ^ r->tag ^ (uint64_t(r->regs) << 32) ^ r->ins);
         valid = r->regs <= 65535 && r->ins <= r->regs && r->row == (r->seed & (ROW_COUNT - 1u))
                 && r->codeBytes && !(r->codeBytes & 1)
-                && r->boundaryBytes == (uint64_t(r->codeBytes) + 3) / 4
                 && range(r->code, r->codeBytes, c->data, c->size)
-                && range(r->tries, r->triesBytes, c->data, c->size)
-                && range(r->boundary, r->boundaryBytes, 0, c->boundaryBytes);
+                && range(r->tries, r->triesBytes, c->data, c->size);
     }
     wipe(&root, sizeof(root));
     wipe(bytes, sizeof(bytes));
@@ -130,16 +127,15 @@ static bool initialize(void *argument) {
     size_t allocation = 0;
     bool ok = false;
     do {
-        if (!b || m->size < HEADER || memcmp(b, "VMOD0004", 8)
-                || u32(b + 8) != 4 || u32(b + 12) != ROW_COUNT || u32(b + 16) != m->moduleId
-                || u32(b + 24) != HEADER || u32(b + 44) != m->size || u64(b + 48) != m->buildId
+        if (!b || m->size < HEADER || memcmp(b, "VMOD0005", 8)
+                || u32(b + 8) != 5 || u32(b + 12) != ROW_COUNT || u32(b + 16) != m->moduleId
+                || u32(b + 24) != HEADER || u32(b + 32) || u32(b + 36)
+                || u32(b + 44) != m->size || u64(b + 48) != m->buildId
                 || u32(b + 56) || u32(b + 60) || vmCodecHash(b, m->size) != m->hash) break;
-        uint32_t count = u32(b + 20), map = u32(b + 28), boundary = u32(b + 32);
-        uint32_t boundaryBytes = u32(b + 36), data = u32(b + 40);
+        uint32_t count = u32(b + 20), map = u32(b + 28), data = u32(b + 40);
         if (uint64_t(HEADER) + uint64_t(count) * (8 + RECORD) != map
-                || uint64_t(map) + MAP_BYTES != boundary
-                || uint64_t(boundary) + boundaryBytes != data || data > m->size) break;
-        allocation = sizeof(Context) + size_t(boundaryBytes);
+                || uint64_t(map) + MAP_BYTES != data || data > m->size) break;
+        allocation = sizeof(Context);
         void *memory = mmap(nullptr, allocation, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (memory == MAP_FAILED) break;
         c = static_cast<Context *>(memory);
@@ -148,10 +144,8 @@ static bool initialize(void *argument) {
         c->rootPad = rotl64(pad, 23u) ^ ROOT_PAD_COOKIE;
         wipe(&pad, sizeof(pad));
         c->blob = b; c->size = m->size; c->count = count;
-        c->records = HEADER + count * 8; c->map = map; c->boundaryBytes = boundaryBytes; c->data = data;
+        c->records = HEADER + count * 8; c->map = map; c->data = data;
         decode(c->rows, b + map, MAP_BYTES, root, m->moduleId, NMMP_READER_MAP);
-        auto *bounds = reinterpret_cast<uint8_t *>(c + 1);
-        decode(bounds, b + boundary, boundaryBytes, root, m->moduleId, NMMP_READER_DIRECTORY);
         bool valid = true;
         for (unsigned row = 0; row < ROW_COUNT; ++row) {
             bool seen[256] = {};
@@ -164,11 +158,10 @@ static bool initialize(void *argument) {
         }
         if (!valid) break;
         // Only initialization allocates metadata proportional to the method count.
-        scratch = calloc(count ? count : 1, sizeof(Span) * 3 + sizeof(uint32_t) + 1);
+        scratch = calloc(count ? count : 1, sizeof(Span) * 2 + sizeof(uint32_t) + 1);
         if (!scratch) break;
         auto *codeSpans = static_cast<Span *>(scratch);
-        auto *boundSpans = codeSpans + count * 2;
-        auto *ids = reinterpret_cast<uint32_t *>(boundSpans + count);
+        auto *ids = reinterpret_cast<uint32_t *>(codeSpans + count * 2);
         auto *seen = reinterpret_cast<uint8_t *>(ids + count);
         uint32_t codeCount = 0, previous = 0;
         for (uint32_t i = 0; i < count && valid; ++i) {
@@ -183,17 +176,10 @@ static bool initialize(void *argument) {
                 ids[i] = r.id;
                 codeSpans[codeCount++] = {r.code, r.codeBytes};
                 if (r.triesBytes) codeSpans[codeCount++] = {r.tries, r.triesBytes};
-                boundSpans[i] = {r.boundary, r.boundaryBytes};
-                const uint8_t *kinds = bounds + r.boundary;
-                if ((kinds[0] & 15) != NMMP_READER_FETCH) valid = false;
-                for (uint32_t pc = 0; pc < r.codeBytes / 2; ++pc)
-                    if (((kinds[pc / 2] >> ((pc & 1) * 4)) & 15) > NMMP_READER_PAYLOAD) valid = false;
-                if ((r.codeBytes / 2 & 1) && (kinds[r.boundaryBytes - 1] & 0xf0)) valid = false;
             }
             wipe(&r, sizeof(r));
         }
-        if (!valid || !partition(codeSpans, codeCount, data, m->size)
-                || !partition(boundSpans, count, 0, boundaryBytes)) break;
+        if (!valid || !partition(codeSpans, codeCount, data, m->size)) break;
         qsort(ids, count, sizeof(uint32_t), compareId);
         for (uint32_t i = 1; i < count; ++i) if (ids[i] == ids[i - 1]) valid = false;
         if (!valid || __atomic_load_n(&m->init.state, __ATOMIC_ACQUIRE) != 1) break;
@@ -241,8 +227,7 @@ jvalue vmExecuteToken(JNIEnv *env, const vmDemandModule *m, u4 token,
     const uint64_t effectiveSeed = r.seed ^ poison;
     const uint32_t effectiveRow = (r.row ^ uint32_t(poison)) & (ROW_COUNT - 1u);
     VmReader reader(c->blob + r.code, r.codeBytes, c->blob + r.tries, r.triesBytes,
-            reinterpret_cast<const uint8_t *>(c + 1) + r.boundary, effectiveSeed,
-            c->rows + effectiveRow * 256);
+            effectiveSeed, c->rows + effectiveRow * 256);
     const vmCode frame = {nullptr, r.codeBytes / 2, regs, regFlags, nullptr, r.triesBytes, &reader, registerCapacity};
     wipe(&r, sizeof(r));
     return vmInterpretReader(env, &frame, resolver, &reader);

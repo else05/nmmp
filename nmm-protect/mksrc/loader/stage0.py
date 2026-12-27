@@ -38,10 +38,18 @@ def instruction(opcodes, op, dst=0, a=0, b=0, imm=0, target=0):
     return bytes(data)
 
 
-def generate(key, build_id, random_bytes=None):
-    """Return four descriptors in LE key-word order. RNG injection is for tests."""
+def generate(key, build_id, random_bytes=None, host_probes=0):
+    """Return four descriptors in LE key-word order. RNG injection is for tests.
+
+    When host_probes > 0, each program invokes CALL_HOST on a randomized permutation
+    of slots [0, host_probes) passing random (salt, mix) pairs and folds
+    (ret ^ salt ^ mix) directly into the recovered key word so any tampered probe
+    silently corrupts the ChaCha20 key without an explicit branch to patch.
+    """
     if len(key) != 32 or len(build_id) != 16:
         raise ValueError('stage0 requires a 32-byte key and 16-byte build ID')
+    if host_probes < 0 or host_probes > fmt.MAX_HOSTS:
+        raise ValueError('stage0 host_probes out of range')
     random_bytes = os.urandom if random_bytes is None else random_bytes
     low, high = struct.unpack('<2Q', build_id)
     programs = []
@@ -66,7 +74,11 @@ def generate(key, build_id, random_bytes=None):
         for index in range(len(order) - 1, 0, -1):
             other = random_byte() % (index + 1)
             order[index], order[other] = order[other], order[index]
-        success_size = (5, 7, 9)[template]
+        probe_slots = list(range(host_probes))
+        for index in range(len(probe_slots) - 1, 0, -1):
+            other = random_byte() % (index + 1)
+            probe_slots[index], probe_slots[other] = probe_slots[other], probe_slots[index]
+        success_size = (5, 7, 9)[template] + host_probes * 6
         sizes = (5, 5, success_size, 1)
         offsets, position = {}, 1
         for block in order:
@@ -109,6 +121,18 @@ def generate(key, build_id, random_bytes=None):
                         (fmt.CONST, dict(dst=left, imm=1)),
                         (fmt.SHL, dict(dst=carry, a=carry, b=left)),
                         (fmt.SUB, dict(dst=fmt.VALUE_REGISTER, a=temporary, b=carry)),
+                    ])
+                r_salt, r_mix, r_ret = registers[8:11]
+                for slot in probe_slots:
+                    salt = int.from_bytes(random_bytes(8)[:8], 'little')
+                    mix_val = int.from_bytes(random_bytes(8)[:8], 'little')
+                    insns.extend([
+                        (fmt.CONST, dict(dst=r_salt, imm=salt)),
+                        (fmt.CONST, dict(dst=r_mix, imm=mix_val)),
+                        (fmt.CALL_HOST, dict(dst=r_ret, a=r_salt, b=r_mix, target=slot)),
+                        (fmt.XOR, dict(dst=r_ret, a=r_ret, b=r_salt)),
+                        (fmt.XOR, dict(dst=r_ret, a=r_ret, b=r_mix)),
+                        (fmt.XOR, dict(dst=fmt.VALUE_REGISTER, a=fmt.VALUE_REGISTER, b=r_ret)),
                     ])
                 insns.extend([
                     (fmt.CONST, dict(dst=fmt.STATUS_REGISTER, imm=fmt.SUCCESS_STATUS)),

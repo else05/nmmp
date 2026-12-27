@@ -11,7 +11,7 @@ for vector in vectors:
     name = vector['name'].encode('utf-8')
     code = bytes.fromhex(vector['codeHex'])
     ops = bytes.fromhex(vector['opcodesHex'])
-    assert len(ops) == 14
+    assert len(ops) == 15
     out += struct.pack('<I', len(name)) + name
     out += struct.pack('<I', len(code)) + code
     out += struct.pack('<Q', int(vector['keyHex'], 16)) + ops

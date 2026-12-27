@@ -39,7 +39,7 @@ static inline uint64_t nmmpMonotonicNanosHw(void) {
 #endif
 }
 
-#define NMMP_ENTRY_GUARD_COUNT 15
+#define NMMP_ENTRY_GUARD_COUNT 16
 #define NMMP_ENTRY_GUARD_BYTES 32
 typedef struct {
     uintptr_t addresses[NMMP_ENTRY_GUARD_COUNT];

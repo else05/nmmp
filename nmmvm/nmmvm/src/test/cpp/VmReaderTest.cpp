@@ -5,8 +5,7 @@
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
 int main() {
     {
-        VmReader encoded(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries),
-                         vectorBoundaries, vectorSeed);
+        VmReader encoded(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries), vectorSeed);
         // Reverse order and repeated domain changes exercise random access and cache replacement.
         for (int pass = 0; pass < 3; ++pass) for (int pc = 79; pc >= 0; --pc) {
             unsigned domain = (vectorBoundaries[pc / 2] >> ((pc & 1) * 4)) & 15;
@@ -16,18 +15,22 @@ int main() {
             else {
                 int start = pc;
                 while (((vectorBoundaries[start / 2] >> ((start & 1) * 4)) & 15) != NMMP_READER_FETCH) --start;
-                value = encoded.operand(start, pc - start);
+                value = domain == NMMP_READER_WIDE
+                        ? encoded.wideOperand(start, pc - start)
+                        : encoded.operand(start, pc - start);
             }
             CHECK(value == (vectorPlain[pc * 2] | (uint16_t(vectorPlain[pc * 2 + 1]) << 8)));
             CHECK(encoded.try16(pc * 2) == value);
         }
         CHECK(!encoded.failed());
-        CHECK(!encoded.target(1)); // operand is not an executable instruction
-        VmReader bad(vectorCode, sizeof(vectorCode), nullptr, 0, vectorBoundaries, vectorSeed);
-        bad.operand(0, 2); CHECK(bad.failed()); // crosses into the next instruction
+        CHECK(!encoded.target(-1));
+        CHECK(!encoded.target(80));
+        VmReader bad(vectorCode, sizeof(vectorCode), nullptr, 0, vectorSeed);
+        bad.operand(0, 5); CHECK(bad.failed()); // delta > 4 is out of bounds
+        VmReader badWide(vectorCode, sizeof(vectorCode), nullptr, 0, vectorSeed);
+        badWide.wideOperand(79, 1); CHECK(badWide.failed()); // out of codeUnits
 
-        VmReader cached(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries),
-                        vectorBoundaries, vectorSeed);
+        VmReader cached(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries), vectorSeed);
         for (unsigned pass = 0; pass < 64; ++pass) {
             CHECK(cached.instruction(0) == (vectorPlain[0] | (uint16_t(vectorPlain[1]) << 8)));
             CHECK(cached.operand(0, 1) == (vectorPlain[2] | (uint16_t(vectorPlain[3]) << 8)));
@@ -35,8 +38,7 @@ int main() {
         CHECK(cached.cacheMisses() == 2); // FETCH and OPERAND retain independent cache lines.
 
         // Loop spanning a 64-byte boundary must stay resident in the 16-slot (128B) cache.
-        VmReader loopReader(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries),
-                            vectorBoundaries, vectorSeed);
+        VmReader loopReader(vectorCode, sizeof(vectorCode), vectorTries, sizeof(vectorTries), vectorSeed);
         int firstPc = -1, secondPc = -1;
         for (int pc = 0; pc < 80; ++pc) {
             unsigned domain = (vectorBoundaries[pc / 2] >> ((pc & 1) * 4)) & 15;

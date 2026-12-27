@@ -8,8 +8,8 @@ NmmpCheckStatus nmmpCheckThreadNames();
 NmmpCheckStatus nmmpProbeLoopbackPort(uint16_t port);
 // Scans /proc/net/tcp and /proc/net/tcp6 for a listening socket on the given port (e.g. 23946 / 0x5D8A).
 NmmpCheckStatus nmmpCheckProcNetTcpPort(uint16_t port);
-// Starts an Android API<=28 inotify watcher on /proc/<pid>/mem and /proc/<pid>/pagemap.
-// Safely no-ops if SELinux or platform forbids the watch; invokes onTamper on access.
-void nmmpStartProcMemWatcher(void (*onTamper)(void));
+// Starts an Android API<=28 inotify watcher on /proc/<pid>/mem, pagemap, task/*/mem and auxv.
+// mem/pagemap access invokes onTamper; auxv access sets *auxvFlag without terminating the watcher.
+void nmmpStartProcMemWatcher(void (*onTamper)(void), volatile uint32_t *auxvFlag = nullptr);
 void nmmpStopProcMemWatcher(void);
 #endif

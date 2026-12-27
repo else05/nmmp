@@ -435,7 +435,7 @@ def main():
     source = '#include <stddef.h>\n' + c_array('nmmp_payload', payload)
     source += 'const size_t nmmp_payload_size = sizeof(nmmp_payload);\n'
     import stage0
-    programs = stage0.generate(key, build_id)
+    programs = stage0.generate(key, build_id, host_probes=3)
     source += stage0.c_source(programs)
     (args.directory / 'Payload.c').write_text(source)
     report = {'format_version': 1, 'build_id': build_id.hex(), 'elf_sha256': hashlib.sha256(elf.data).hexdigest(),

@@ -28,12 +28,14 @@ class FixedRandom:
         return hashlib.sha256(struct.pack('<Q', self.counter)).digest()[:size]
 
 
-def reference(program, inputs):
-    """Independent scalar decoder/interpreter for the five emitted semantics."""
+def reference(program, inputs, host_count=0, host_fn=None):
+    """Independent scalar decoder/interpreter for the emitted semantics."""
     code, table = program['code'], program['opcodes']
     if (not code or len(code) % fmt.INSTRUCTION_BYTES
             or len(code) > fmt.MAX_INSTRUCTIONS * fmt.INSTRUCTION_BYTES
-            or len(inputs) > fmt.REGISTERS or len(set(table)) != fmt.OP_COUNT
+            or len(inputs) > fmt.REGISTERS or host_count < 0 or host_count > fmt.MAX_HOSTS
+            or (host_count > 0 and host_fn is None)
+            or len(set(table)) != fmt.OP_COUNT
             or stage0.checksum(code) != program['hash']):
         return False, fmt.FAILURE_VALUE
     plain = bytearray()
@@ -61,6 +63,8 @@ def reference(program, inputs):
         if op == fmt.LOAD_INPUT and a >= len(inputs):
             return False, 0
         if op in (fmt.JULT, fmt.JMP) and target >= len(code) // fmt.INSTRUCTION_BYTES:
+            return False, 0
+        if op == fmt.CALL_HOST and target >= host_count:
             return False, 0
         instructions.append((op, dst, a, b, imm, target))
     registers = [0] * fmt.REGISTERS
@@ -98,6 +102,8 @@ def reference(program, inputs):
                 pc = target
         elif op == fmt.JMP:
             pc = target
+        elif op == fmt.CALL_HOST:
+            registers[dst] = host_fn(target, registers[a], registers[b]) & MASK
         elif op == fmt.RETURN:
             success = registers[fmt.STATUS_REGISTER] == fmt.SUCCESS_STATUS
             return success, registers[fmt.VALUE_REGISTER] if success else fmt.FAILURE_VALUE
@@ -179,6 +185,26 @@ class Stage0Test(unittest.TestCase):
                 code[offset] ^= 1
                 changed['code'] = bytes(code)
                 self.assertEqual(reference(changed, inputs), (False, 0))
+
+    def test_host_probe_coupling_and_tamper_corruption(self):
+        programs = stage0.generate(FIXTURE_KEY, FIXTURE_BUILD_ID, FixedRandom(), host_probes=3)
+        inputs = list(struct.unpack('<2Q', FIXTURE_BUILD_ID))
+        expected_words = struct.unpack('<4Q', FIXTURE_KEY)
+        for program, expected in zip(programs, expected_words):
+            # Missing or insufficient host table fails closed.
+            self.assertEqual(reference(program, inputs), (False, 0))
+            self.assertEqual(reference(program, inputs, 2, lambda s, a, b: a ^ b), (False, 0))
+            # Clean probes recover the exact key word.
+            self.assertEqual(reference(program, inputs, 3, lambda s, a, b: a ^ b), (True, expected))
+            # Any probe returning a non-zero tamper delta or constant 0 corrupts the recovered word.
+            for bad_slot in range(3):
+                ok, val = reference(program, inputs, 3,
+                                    lambda s, a, b, bad=bad_slot: (a ^ b) ^ (0x1111222233334444 if s == bad else 0))
+                self.assertTrue(ok)
+                self.assertNotEqual(val, expected)
+            ok, val = reference(program, inputs, 3, lambda s, a, b: 0)
+            self.assertTrue(ok)
+            self.assertNotEqual(val, expected)
 
     def test_lengths(self):
         for key, build_id in ((b'', FIXTURE_BUILD_ID), (bytes(31), FIXTURE_BUILD_ID),

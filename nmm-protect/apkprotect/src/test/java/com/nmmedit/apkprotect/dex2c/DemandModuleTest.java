@@ -102,20 +102,19 @@ public class DemandModuleTest {
         DemandModule.Built built = module.build();
         byte[] blob = built.blob;
         ByteBuffer h = le(blob);
-        assertEquals("VMOD0004", new String(blob, 0, 8, StandardCharsets.US_ASCII));
-        assertEquals(4, h.getInt(8)); assertEquals(64, h.getInt(12));
+        assertEquals("VMOD0005", new String(blob, 0, 8, StandardCharsets.US_ASCII));
+        assertEquals(5, h.getInt(8)); assertEquals(64, h.getInt(12));
         assertEquals(MODULE, Integer.toUnsignedLong(h.getInt(16)));
         assertEquals(32, h.getInt(20)); assertEquals(64, h.getInt(24));
-        assertEquals(64 + 32 * 64, h.getInt(28));
-        assertEquals(h.getInt(28) + DemandModule.MAP_SIZE, h.getInt(32));
-        assertEquals(32 * 36, h.getInt(36));
-        assertEquals(h.getInt(32) + h.getInt(36), h.getInt(40));
+        assertEquals(64 + 32 * 56, h.getInt(28));
+        assertEquals(0, h.getInt(32));
+        assertEquals(0, h.getInt(36));
+        assertEquals(h.getInt(28) + DemandModule.MAP_SIZE, h.getInt(40));
         assertEquals(blob.length, h.getInt(44)); assertEquals(BUILD, h.getLong(48));
         assertEquals(0, h.getInt(56)); assertEquals(0, h.getInt(60));
         assertEquals(fnv(blob, blob.length), built.hash);
         assertEquals(MODULE, built.moduleId); assertEquals(BUILD, built.buildId);
-        byte[] maps = decode(Arrays.copyOfRange(blob, h.getInt(28), h.getInt(32)), ROOT, MODULE, 7);
-        byte[] bounds = decode(Arrays.copyOfRange(blob, h.getInt(32), h.getInt(40)), ROOT, MODULE, 8);
+        byte[] maps = decode(Arrays.copyOfRange(blob, h.getInt(28), h.getInt(40)), ROOT, MODULE, 7);
         for (int row = 0; row < DemandModule.ROW_COUNT; ++row) {
             Set<Byte> values = new HashSet<>();
             for (int i = 0; i < 256; ++i) values.add(maps[row * 256 + i]);
@@ -125,33 +124,31 @@ public class DemandModuleTest {
                         Arrays.copyOfRange(maps, row * 256, (row + 1) * 256)));
         }
         Set<Integer> recordOffsets = new HashSet<>(), rows = new HashSet<>();
-        Map<Integer, Integer> dataRegions = new TreeMap<>(), boundaryRegions = new TreeMap<>();
+        Map<Integer, Integer> dataRegions = new TreeMap<>();
         long previous = -1;
         boolean reordered = false, highToken = false;
+        byte[] bound = boundaries();
         for (int i = 0; i < 32; ++i) {
             long token = Integer.toUnsignedLong(h.getInt(64 + i * 8));
             assertTrue(token > previous); previous = token;
             highToken |= token >= 0x80000000L;
             int offset = h.getInt(68 + i * 8);
             assertTrue(recordOffsets.add(offset));
-            assertTrue(offset >= 64 + 32 * 8 && offset + 56 <= h.getInt(28));
-            assertEquals(0, (offset - 64 - 32 * 8) % 56);
-            reordered |= offset != 64 + 32 * 8 + i * 56;
-            byte[] record = decode(Arrays.copyOfRange(blob, offset, offset + 56), ROOT, token, 6);
+            assertTrue(offset >= 64 + 32 * 8 && offset + DemandModule.RECORD_SIZE <= h.getInt(28));
+            assertEquals(0, (offset - 64 - 32 * 8) % DemandModule.RECORD_SIZE);
+            reordered |= offset != 64 + 32 * 8 + i * DemandModule.RECORD_SIZE;
+            byte[] record = decode(Arrays.copyOfRange(blob, offset, offset + DemandModule.RECORD_SIZE), ROOT, token, 6);
             ByteBuffer r = le(record);
             long id = Integer.toUnsignedLong(r.getInt(0));
             assertEquals(ids.get(token).longValue(), id);
             assertEquals(fixture(id).descriptorTag, r.getLong(4));
             assertEquals(9, r.getInt(12)); assertEquals(3, r.getInt(16));
-            assertEquals(4, r.getInt(48)); assertEquals(fnv(record, 52), r.getInt(52));
+            assertEquals(5, r.getInt(40)); assertEquals(fnv(record, 44), r.getInt(44));
             long seed = DemandCodec.seed(ROOT, id, r.getLong(4), 9, 3);
-            int row = r.getInt(44); rows.add(row); assertEquals(seed & 63, row);
-            byte[] bound = Arrays.copyOfRange(bounds, r.getInt(36), r.getInt(36) + r.getInt(40));
-            assertArrayEquals(boundaries(), bound);
+            int row = r.getInt(36); rows.add(row); assertEquals(seed & 63, row);
             assertEquals(144, r.getInt(24)); assertEquals(5, r.getInt(32));
             assertNull(dataRegions.put(r.getInt(20), r.getInt(24)));
             assertNull(dataRegions.put(r.getInt(28), r.getInt(32)));
-            assertNull(boundaryRegions.put(r.getInt(36), r.getInt(40)));
             byte[] code = Arrays.copyOfRange(blob, r.getInt(20), r.getInt(20) + r.getInt(24));
             byte[][] domains = new byte[5][];
             for (int domain = 1; domain <= 4; ++domain) domains[domain] = decodeReader(code, seed, domain);
@@ -171,11 +168,6 @@ public class DemandModuleTest {
             assertEquals(cursor, region.getKey().intValue()); cursor += region.getValue();
         }
         assertEquals(blob.length, cursor);
-        cursor = 0;
-        for (Map.Entry<Integer, Integer> region : boundaryRegions.entrySet()) {
-            assertEquals(cursor, region.getKey().intValue()); cursor += region.getValue();
-        }
-        assertEquals(h.getInt(36), cursor);
     }
 
     @Test public void tokenCollisionRetriesAndPreservesEntireUnsignedRange() {
@@ -212,7 +204,7 @@ public class DemandModuleTest {
         ByteBuffer blob = le(new DemandModule(ROOT, MODULE, BUILD, new Random(1)).build().blob);
         final int expectedEnd = DemandModule.HEADER_SIZE + DemandModule.MAP_SIZE;
         assertEquals(0, blob.getInt(20)); assertEquals(64, blob.getInt(28));
-        assertEquals(expectedEnd, blob.getInt(32)); assertEquals(0, blob.getInt(36));
+        assertEquals(0, blob.getInt(32)); assertEquals(0, blob.getInt(36));
         assertEquals(expectedEnd, blob.getInt(40)); assertEquals(expectedEnd, blob.getInt(44));
     }
 
@@ -234,11 +226,11 @@ public class DemandModuleTest {
         assertArrayEquals(blob, fixedVector().blob);
         ByteBuffer h = le(blob);
         assertEquals(0x89abcdefL, Integer.toUnsignedLong(h.getInt(64)));
-        ByteBuffer record = le(decode(Arrays.copyOfRange(blob, h.getInt(68), h.getInt(68) + 56),
+        ByteBuffer record = le(decode(Arrays.copyOfRange(blob, h.getInt(68), h.getInt(68) + DemandModule.RECORD_SIZE),
                 0x0123456789abcdefL, 0x89abcdefL, 6));
         assertEquals(1, record.getInt(0)); assertEquals(2, record.getInt(12));
         assertEquals(0, record.getInt(16)); assertEquals(4, record.getInt(24));
-        assertEquals(0, record.getInt(32)); assertEquals(1, record.getInt(40));
+        assertEquals(0, record.getInt(32)); assertEquals(5, record.getInt(40));
     }
 
     /** Explicit export for the native replay test; ordinary JUnit runs do not write files. */
@@ -248,7 +240,7 @@ public class DemandModuleTest {
         long tag = DemandCodec.tag("LModuleVector;->run()V");
         long seed = DemandCodec.seed(0x0123456789abcdefL, 1, tag, 2, 0);
         JsonObject json = new JsonObject();
-        json.addProperty("format", "VMOD0004");
+        json.addProperty("format", "VMOD0005");
         json.addProperty("blob", "module-vector.bin");
         json.addProperty("rootHex", "0123456789abcdef");
         json.addProperty("moduleId", 9);
@@ -333,7 +325,7 @@ public class DemandModuleTest {
         ByteBuffer header = le(moduleBlob);
         assertEquals(wrapperToken, Integer.toUnsignedLong(header.getInt(64)));
         int recordOffset = header.getInt(68);
-        ByteBuffer record = le(decode(Arrays.copyOfRange(moduleBlob, recordOffset, recordOffset + 56), ROOT, wrapperToken, 6));
+        ByteBuffer record = le(decode(Arrays.copyOfRange(moduleBlob, recordOffset, recordOffset + DemandModule.RECORD_SIZE), ROOT, wrapperToken, 6));
         assertEquals(header.getInt(40), record.getInt(20));
         assertEquals(0, record.getInt(32));
         assertEquals(moduleBlob.length, record.getInt(28));

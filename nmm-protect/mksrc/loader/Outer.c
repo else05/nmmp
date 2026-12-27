@@ -56,6 +56,43 @@ static uint64_t nanos(void) {
 #endif
 }
 
+typedef struct {
+    uint64_t delta[3];
+    uint8_t ran[3];
+} OuterGuardState;
+
+static uint64_t outer_guard_eval(OuterGuardState *state, unsigned index,
+                                 uint64_t salt, uint64_t mix_val) {
+#if defined(NMMP_PROTECTION_POLICY_FLAGS) && ((NMMP_PROTECTION_POLICY_FLAGS) & 1u)
+    if (!state->ran[index]) {
+        int hit = 0;
+        if (index == 0u) hit = nmmp_outer_check_tracer();
+        else if (index == 1u) hit = nmmp_outer_check_maps();
+        else hit = nmmp_outer_check_ida_port();
+        state->delta[index] = hit != 0
+                ? (UINT64_C(0x1111222233334444) * (uint64_t)(index + 1u))
+                : 0u;
+        state->ran[index] = 1u;
+    }
+    return salt ^ mix_val ^ state->delta[index];
+#else
+    (void)state; (void)index;
+    return salt ^ mix_val;
+#endif
+}
+
+static uint64_t outer_host_probe_0(void *ctx, uint64_t a, uint64_t b) {
+    return outer_guard_eval((OuterGuardState *)ctx, 0u, a, b);
+}
+
+static uint64_t outer_host_probe_1(void *ctx, uint64_t a, uint64_t b) {
+    return outer_guard_eval((OuterGuardState *)ctx, 1u, a, b);
+}
+
+static uint64_t outer_host_probe_2(void *ctx, uint64_t a, uint64_t b) {
+    return outer_guard_eval((OuterGuardState *)ctx, 2u, a, b);
+}
+
 static int initialize(void *opaque) {
     LoadArguments *args = opaque;
     int api = android_get_device_api_level();
@@ -64,18 +101,20 @@ static int initialize(void *opaque) {
     if ((*args->vm)->GetEnv(args->vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return -1;
     uint8_t key[32] = {0}, *decoded = NULL;
     size_t decoded_size = 0;
-    int error = -7;
-    volatile uint64_t guard_live = nmmp_outer_pre_unpack_guard();
-    if (guard_live != NMMP_OUTER_GUARD_PASS_TOKEN) goto failed;
+    int error = -6;
     uint64_t start = nanos();
-    error = -6;
-    if (!nmmpRecoverStage0(nmmp_stage0_programs, nmmp_build_id, key)) goto failed;
-    /* Re-read volatile guard_live so the compiler cannot fold guard_delta to 0
-       after the branch; NOPing the branch or forcing guard=0 corrupts key. */
-    const uint64_t guard_delta = guard_live ^ NMMP_OUTER_GUARD_PASS_TOKEN;
-    for (size_t i = 0; i < sizeof(key); ++i) {
-        key[i] ^= (uint8_t)(guard_delta >> ((i & 7u) * 8u));
-    }
+    OuterGuardState guard_state = {{0}, {0}};
+    const uint64_t host_mask = start ^ (uint64_t)(uintptr_t)&guard_state ^ UINT64_C(0x9fb21c651e98df25);
+    uintptr_t host_entries[3] = {
+        nmmpNativeMaskHostFn(outer_host_probe_0, host_mask, 0u),
+        nmmpNativeMaskHostFn(outer_host_probe_1, host_mask, 1u),
+        nmmpNativeMaskHostFn(outer_host_probe_2, host_mask, 2u),
+    };
+    const NmmpNativeHostTable hosts = {host_entries, 3u, host_mask, &guard_state, 0u, 0u};
+    const bool stage0_ok = nmmpRecoverStage0WithHosts(nmmp_stage0_programs, nmmp_build_id, &hosts, key);
+    crypto_wipe(host_entries, sizeof(host_entries));
+    crypto_wipe(&guard_state, sizeof(guard_state));
+    if (!stage0_ok) goto failed;
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
     uint64_t recovered = nanos();
 #endif

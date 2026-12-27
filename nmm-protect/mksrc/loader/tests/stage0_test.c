@@ -11,12 +11,23 @@ static void check(int ok, const char *message) {
 static void cleared(const uint8_t *key) {
     for (unsigned i = 0; i < 32; ++i) check(!key[i], "partial stage0 key not erased");
 }
+static uint64_t dummy_host(void *ctx, uint64_t a, uint64_t b) {
+    (void)ctx;
+    return a ^ b;
+}
+
 int main(int argc, char **argv) {
     check(argc == 2, "expected golden envelope path");
     uint8_t build[16], key[32];
     for (unsigned i = 0; i < 16; ++i) build[i] = i;
     check(nmmpRecoverStage0(nmmp_stage0_programs, build, key), "stage0 recovery");
     for (unsigned i = 0; i < 32; ++i) check(key[i] == i, "stage0 key mismatch");
+    const uint64_t mask = UINT64_C(0x123456789abcdef0);
+    uintptr_t entries[1] = { nmmpNativeMaskHostFn(dummy_host, mask, 0) };
+    NmmpNativeHostTable hosts = { entries, 1, mask, NULL, 0, 0 };
+    memset(key, 0, sizeof(key));
+    check(nmmpRecoverStage0WithHosts(nmmp_stage0_programs, build, &hosts, key), "stage0 recovery with host table");
+    for (unsigned i = 0; i < 32; ++i) check(key[i] == i, "stage0 key mismatch with host table");
     for (unsigned pos = 0; pos < 16; ++pos) {
         build[pos] ^= 0x80; memset(key, 0xa5, sizeof(key));
         check(!nmmpRecoverStage0(nmmp_stage0_programs, build, key), "wrong full build ID accepted");

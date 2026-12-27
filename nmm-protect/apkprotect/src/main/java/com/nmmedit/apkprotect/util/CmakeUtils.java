@@ -118,7 +118,7 @@ public class CmakeUtils {
         writeCodecConfig(new File(srcDir, "vm/include/VmCodecConfig.h"), protectionContext);
         try (Writer writer = new OutputStreamWriter(new FileOutputStream(
                 new File(srcDir, "vm/include/NativeProgramConfig.h")), StandardCharsets.UTF_8)) {
-            NativeProgram.root(protectionContext.getBuildId()).writeHeader(writer);
+            NativeProgram.writeConfigHeader(writer, protectionContext.getBuildId());
         }
 
         //处理指令及apk验证,生成新的c文件

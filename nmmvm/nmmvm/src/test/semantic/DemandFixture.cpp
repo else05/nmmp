@@ -78,7 +78,7 @@ jvalue vmExecuteDemand(JNIEnv *env, const vmDemandCode *c, regptr_t *regs,
         volatile uint64_t *wipe = &root; *wipe = 0;
         demandError(env); return {};
     }
-    VmReader reader(c->code, c->codeBytes, c->tries, c->triesBytes, c->boundaries, methodSeed(root, c));
+    VmReader reader(c->code, c->codeBytes, c->tries, c->triesBytes, methodSeed(root, c));
     volatile uint64_t *wipe = &root; *wipe = 0;
     const vmCode frame = {nullptr, c->codeBytes / 2, regs, regFlags, nullptr, c->triesBytes, &reader, registerCapacity};
     return vmInterpretReader(env, &frame, resolver, &reader);

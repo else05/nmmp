@@ -18,6 +18,11 @@
 #include "PrivateLoaderState.h"
 #include "VmCodec.h"
 #include "JNIWrapper.h"
+#include "NativeVm.h"
+#include "NativeProgramConfig.h"
+#if defined(__ANDROID__)
+#include <android/api-level.h>
+#endif
 
 extern "C" {
 void vmExecuteToken(void);
@@ -60,6 +65,13 @@ static bool gAppDebuggable;
 static int gNativeIntegrity = NMMP_NATIVE_NOT_APPLICABLE;
 static uint32_t gNativeShard;
 static NmmpProtectionEvidence gStartupEnvironment = {};
+static uint64_t gPoisonPad;
+static uint64_t gEncodedPoison;
+static uint64_t gPoisonNonce;
+static volatile uint32_t gAuxvAccessDetected;
+static uint32_t gNoNewPrivsActive;
+static uint64_t gLastTimingCheckNanos;
+static int gTimingRatioStatus = NMMP_CHECK_NOT_APPLICABLE;
 
 // Cached android/os/Debug GlobalRef & jmethodIDs to avoid per-round JNI lookup.
 static pthread_mutex_t gJavaDebugLock = PTHREAD_MUTEX_INITIALIZER;
@@ -88,6 +100,7 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
         {NMMP_CHECK_APP_DEBUG, NMMP_POLICY_CHECK_DEBUG, "ApplicationDebuggable", true},
         {NMMP_CHECK_IDA_PORT, NMMP_POLICY_CHECK_DEBUG, "ProcNetTcp23946", false},
         {NMMP_CHECK_ART_DEBUGGER, NMMP_POLICY_CHECK_DEBUG, "ArtDebuggerActive", false},
+        {NMMP_CHECK_TIMING_RATIO, NMMP_POLICY_CHECK_DEBUG, "SyscallTimingRatio", false},
         {NMMP_CHECK_MAPS, NMMP_POLICY_CHECK_MAPS, "InjectedMaps", false},
         {NMMP_CHECK_MODULE_ORIGINS, NMMP_POLICY_CHECK_MAPS, "ModuleOrigins", false},
         {NMMP_CHECK_THREADS, NMMP_POLICY_CHECK_ENVIRONMENT, "ThreadNames", false},
@@ -95,7 +108,8 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
         {NMMP_CHECK_PORT_SECONDARY, NMMP_POLICY_CHECK_ENVIRONMENT, "Loopback27043", false},
         {NMMP_CHECK_FRAMEWORK_CLASSES, NMMP_POLICY_CHECK_ENVIRONMENT, "FrameworkClasses", true},
         {NMMP_CHECK_PACKAGE_CREATOR, NMMP_POLICY_CHECK_ENVIRONMENT, "PackageCreator", true},
-        {NMMP_CHECK_APP_ENV, NMMP_POLICY_CHECK_ENVIRONMENT, "AppEnvironment", true}
+        {NMMP_CHECK_APP_ENV, NMMP_POLICY_CHECK_ENVIRONMENT, "AppEnvironment", true},
+        {NMMP_CHECK_AUXV_WATCH, NMMP_POLICY_CHECK_ENVIRONMENT, "AuxvWatch", false}
     };
     unsigned executed = 0, cached = 0, disabled = 0, pass = 0, signal = 0, unknown = 0, na = 0;
     for (const auto &point : points) {
@@ -166,6 +180,8 @@ static void recordCheck(NmmpProtectionEvidence *evidence, uint32_t bit, NmmpChec
             : bit == NMMP_CHECK_PACKAGE_CREATOR ? "packageCreator"
             : bit == NMMP_CHECK_IDA_PORT ? "idaPort23946"
             : bit == NMMP_CHECK_ART_DEBUGGER ? "artDebuggerActive"
+            : bit == NMMP_CHECK_TIMING_RATIO ? "syscallTimingRatio"
+            : bit == NMMP_CHECK_AUXV_WATCH ? "auxvWatch"
             : bit == NMMP_CHECK_APP_ENV ? "appEnvironment" : "moduleOrigins";
     const char *result = status == NMMP_CHECK_PASS ? "PASS"
             : status == NMMP_CHECK_SIGNAL ? "SIGNAL"
@@ -181,12 +197,95 @@ static bool integrityLatchReady() {
     return __atomic_load_n(&gIntegrityLatch, __ATOMIC_ACQUIRE) == kIntegrityLatchReady;
 }
 
+static uint64_t ensurePoisonPad(uint64_t seedHint) {
+    const uint64_t existing = __atomic_load_n(&gPoisonPad, __ATOMIC_ACQUIRE);
+    if (existing) return existing;
+    uint64_t x = seedHint ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&gPoisonPad))
+            ^ (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&nmmpProtectionEntryGuard)) << 13U)
+            ^ NMMP_VM_BUILD_ID ^ UINT64_C(0x6c8e9cf570932bd5);
+    x = (x ^ (x >> 30U)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27U)) * UINT64_C(0x94d049bb133111eb);
+    x ^= x >> 31U;
+    if (!x) x = UINT64_C(0x517cc1b727220a95);
+    uint64_t expected = 0;
+    if (__atomic_compare_exchange_n(&gPoisonPad, &expected, x, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return x;
+    }
+    return expected;
+}
+
+static uint64_t policyHostGuard(void *raw, uint64_t salt, uint64_t mixVal) {
+    const uint32_t flags = raw ? *static_cast<const uint32_t *>(raw) : nmmpProtectionPolicyFlags();
+    uint64_t delta = 0;
+    if (__atomic_load_n(&nmmpProtectionEntryGuard.failed, __ATOMIC_ACQUIRE)) delta |= UINT64_C(1);
+    if (!integrityLatchReady()) delta |= UINT64_C(2);
+    if (__atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE)) delta |= UINT64_C(4);
+    const int nativeIntegrity = __atomic_load_n(&gNativeIntegrity, __ATOMIC_ACQUIRE);
+    if (nativeIntegrity != NMMP_NATIVE_MATCH
+            && !(nativeIntegrity == NMMP_NATIVE_UNAVAILABLE && !(flags & NMMP_POLICY_ENFORCE))) {
+        delta |= UINT64_C(8);
+    }
+    if ((flags & NMMP_POLICY_ENFORCE)
+            && __atomic_load_n(&gCallerStackStatus, __ATOMIC_ACQUIRE) == NMMP_CHECK_SIGNAL) {
+        delta |= UINT64_C(16);
+    }
+    return salt ^ mixVal ^ delta;
+}
+
+static uint64_t policyHostDecision(void *raw, uint64_t salt, uint64_t mixVal) {
+    const uint32_t flags = raw ? *static_cast<const uint32_t *>(raw) : nmmpProtectionPolicyFlags();
+    NmmpProtectionState state = NMMP_PROTECTION_UNKNOWN;
+    uint32_t reasons = 0;
+    const uint64_t encoded = __atomic_load_n(&gDecision, __ATOMIC_ACQUIRE);
+    if (!nmmpProtectionDecodeDecision(encoded, &state, &reasons)) {
+        return salt ^ mixVal ^ UINT64_C(0x80000000);
+    }
+    if (state == NMMP_PROTECTION_INTEGRITY_FAILURE) {
+        return salt ^ mixVal ^ (UINT64_C(0x40000000) | (static_cast<uint64_t>(reasons) << 2U) | 3U);
+    }
+    if (!nmmpProtectionAllowState(flags, state)) {
+        return salt ^ mixVal ^ ((static_cast<uint64_t>(reasons) << 2U) | static_cast<uint64_t>(state) | 1U);
+    }
+    return salt ^ mixVal;
+}
+
+static void refreshEncodedPoison(uint64_t padHint = 0) {
+    const uint64_t pad = ensurePoisonPad(padHint);
+    uint32_t flags = nmmpProtectionPolicyFlags();
+    const uint64_t nonce = __atomic_add_fetch(&gPoisonNonce, UINT64_C(0x9e3779b97f4a7c15), __ATOMIC_RELAXED)
+            ^ __atomic_load_n(&gLastCheckNanos, __ATOMIC_RELAXED);
+    const uint64_t hostMask = pad ^ nonce ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&flags));
+    uintptr_t entries[2] = {
+        nmmpNativeMaskHostFn(policyHostGuard, hostMask, 0u),
+        nmmpNativeMaskHostFn(policyHostDecision, hostMask, 1u),
+    };
+    uintptr_t codeStart = 0;
+    uintptr_t codeEnd = 0;
+#if defined(NMMP_PRIVATE_LINKER)
+    if (nmmp_private_image_start && nmmp_private_image_size) {
+        codeStart = reinterpret_cast<uintptr_t>(nmmp_private_image_start);
+        codeEnd = codeStart + nmmp_private_image_size;
+    }
+#endif
+    const NmmpNativeHostTable hosts = {entries, 2u, hostMask, &flags, codeStart, codeEnd};
+    const uint64_t inputs[3] = {NMMP_VM_BUILD_ID, pad, nonce};
+    uint64_t encoded = 0;
+    const bool ok = nmmpNativeRunWithHosts(&NMMP_POLICY_PROGRAM, inputs, 3u, &hosts, &encoded);
+    volatile uint8_t *wipeEntries = reinterpret_cast<volatile uint8_t *>(entries);
+    for (size_t i = 0; i < sizeof(entries); ++i) wipeEntries[i] = 0;
+    if (!ok) {
+        encoded = pad ^ UINT64_C(0x9e3779b97f4a7c15);
+    }
+    __atomic_store_n(&gEncodedPoison, encoded, __ATOMIC_RELEASE);
+}
+
 static void markIntegrityFailureState() {
     const uint32_t previous = __atomic_exchange_n(&gIntegrityLatch, kIntegrityLatchFailed, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gDecision,
                      nmmpProtectionEncodeDecision(NMMP_PROTECTION_INTEGRITY_FAILURE,
                                                   NMMP_REASON_INTEGRITY),
                      __ATOMIC_RELEASE);
+    refreshEncodedPoison();
     if (previous == kIntegrityLatchReady
             && (nmmpProtectionPolicyFlags() & NMMP_POLICY_ENFORCE)) {
         nmmpProtectionMarkerPersist();
@@ -208,14 +307,23 @@ static void publish(const NmmpProtectionDecision &result) {
     for (;;) {
         NmmpProtectionState state;
         uint32_t reasons;
-        if (!integrityLatchReady()) return;
+        if (!integrityLatchReady()) {
+            refreshEncodedPoison();
+            return;
+        }
         if (!nmmpProtectionDecodeDecision(previous, &state, &reasons)) {
             markIntegrityFailureState();
             return;
         }
-        if (state == NMMP_PROTECTION_INTEGRITY_FAILURE) return;
+        if (state == NMMP_PROTECTION_INTEGRITY_FAILURE) {
+            refreshEncodedPoison();
+            return;
+        }
         if (__atomic_compare_exchange_n(&gDecision, &previous, next, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            refreshEncodedPoison();
+            return;
+        }
     }
 }
 
@@ -298,13 +406,17 @@ static bool readProc(const char *path, char *buffer, size_t capacity, size_t *si
     return readProcFile(path, buffer, capacity, size, false, nullptr);
 }
 
-static bool tracerPid(bool *traced) {
-    // XOR 0x5a: "/proc/self/status", "TracerPid:"
+static bool tracerPid(bool *traced, bool *noNewPrivs) {
+    if (noNewPrivs) *noNewPrivs = false;
+    // XOR 0x5a: "/proc/self/status", "TracerPid:", "NoNewPrivs:"
     static const volatile uint8_t kStatusPath[] = {
             0x75,0x2a,0x28,0x35,0x39,0x75,0x29,0x3f,0x36,0x3c,0x75,0x29,0x2e,0x3b,0x2e,0x2f,0x29
     };
     static const volatile uint8_t kTracerKey[] = {
             0x0e,0x28,0x3b,0x39,0x3f,0x28,0x0a,0x33,0x3e,0x60
+    };
+    static const volatile uint8_t kNoNewPrivsKey[] = {
+            0x14,0x35,0x14,0x3f,0x2d,0x0a,0x28,0x33,0x2c,0x29,0x60
     };
     char statusPath[sizeof(kStatusPath) + 1];
     for (size_t i = 0; i < sizeof(kStatusPath); ++i) statusPath[i] = static_cast<char>(kStatusPath[i] ^ 0x5a);
@@ -318,6 +430,25 @@ static bool tracerPid(bool *traced) {
     if (spoofed) {
         *traced = true;
         return true;
+    }
+    if (noNewPrivs) {
+        bool checkPrivs = true;
+#if defined(__ANDROID__) && defined(__aarch64__)
+        const int api = android_get_device_api_level();
+        const long curUid = nmmpRawGetuid();
+        checkPrivs = (api == 26 || api == 27) && curUid >= 0 && (curUid % 100000L) < 90000L;
+#endif
+        if (checkPrivs) {
+            char privsKey[sizeof(kNoNewPrivsKey) + 1];
+            decodePolicyXor(kNoNewPrivsKey, sizeof(kNoNewPrivsKey), privsKey);
+            const char *privField = std::strstr(buffer, privsKey);
+            std::memset(privsKey, 0, sizeof(privsKey));
+            if (privField && (privField == buffer || privField[-1] == '\n')) {
+                privField += sizeof(kNoNewPrivsKey);
+                while (*privField == ' ' || *privField == '\t') ++privField;
+                if (*privField >= '1' && *privField <= '9') *noNewPrivs = true;
+            }
+        }
     }
     char tracerKey[sizeof(kTracerKey) + 1];
     for (size_t i = 0; i < sizeof(kTracerKey); ++i) tracerKey[i] = static_cast<char>(kTracerKey[i] ^ 0x5a);
@@ -336,6 +467,63 @@ static bool tracerPid(bool *traced) {
     }
     *traced = digit && value != 0;
     return digit;
+}
+
+static NmmpCheckStatus probeSyscallTimingRatio(bool tightened) {
+    // XOR 0x5a: "/proc/self/status", "/proc/cpuinfo"
+    static const volatile uint8_t kStatusPath[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x29,0x3f,0x36,0x3c,0x75,0x29,0x2e,0x3b,0x2e,0x2f,0x29
+    };
+    static const volatile uint8_t kCpuinfoPath[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x39,0x2a,0x2f,0x33,0x34,0x3c,0x35
+    };
+    char statusPath[sizeof(kStatusPath) + 1];
+    char cpuinfoPath[sizeof(kCpuinfoPath) + 1];
+    decodePolicyXor(kStatusPath, sizeof(kStatusPath), statusPath);
+    decodePolicyXor(kCpuinfoPath, sizeof(kCpuinfoPath), cpuinfoPath);
+
+    const uint64_t deadlineStart = monotonicNanos();
+    if (!deadlineStart) {
+        std::memset(statusPath, 0, sizeof(statusPath));
+        std::memset(cpuinfoPath, 0, sizeof(cpuinfoPath));
+        return NMMP_CHECK_NOT_APPLICABLE;
+    }
+    uint64_t statusNs[3] = {0, 0, 0};
+    uint64_t cpuinfoNs[3] = {0, 0, 0};
+    bool applicable = true;
+    static const unsigned kBatchIterations = 256u;
+    for (unsigned batch = 0; batch < 3u && applicable; ++batch) {
+        const uint64_t s0 = monotonicNanos();
+        for (unsigned i = 0; i < kBatchIterations; ++i) {
+            const long fd = nmmpRawOpenAt(AT_FDCWD, statusPath, O_RDONLY | O_CLOEXEC, 0);
+            if (fd < 0) { applicable = false; break; }
+            nmmpRawClose(static_cast<int>(fd));
+        }
+        const uint64_t s1 = monotonicNanos();
+        if (!applicable || !s0 || !s1 || s1 <= s0) { applicable = false; break; }
+        statusNs[batch] = s1 - s0;
+
+        const uint64_t c0 = monotonicNanos();
+        for (unsigned i = 0; i < kBatchIterations; ++i) {
+            const long fd = nmmpRawOpenAt(AT_FDCWD, cpuinfoPath, O_RDONLY | O_CLOEXEC, 0);
+            if (fd < 0) { applicable = false; break; }
+            nmmpRawClose(static_cast<int>(fd));
+        }
+        const uint64_t c1 = monotonicNanos();
+        if (!applicable || !c0 || !c1 || c1 <= c0) { applicable = false; break; }
+        cpuinfoNs[batch] = c1 - c0;
+
+        if (c1 - deadlineStart > UINT64_C(150000000)) {
+            applicable = false;
+            break;
+        }
+    }
+    std::memset(statusPath, 0, sizeof(statusPath));
+    std::memset(cpuinfoPath, 0, sizeof(cpuinfoPath));
+    if (!applicable) return NMMP_CHECK_NOT_APPLICABLE;
+    const unsigned verdict = nmmpEvaluateSyscallTimingRatio(statusNs, cpuinfoNs, tightened);
+    return verdict == 1u ? NMMP_CHECK_SIGNAL
+            : verdict == 0u ? NMMP_CHECK_PASS : NMMP_CHECK_NOT_APPLICABLE;
 }
 
 static uint8_t lower(uint8_t value) {
@@ -545,12 +733,15 @@ static NmmpNativeIntegrityResult verifyImages(bool full, bool skipPrivate, bool 
 
 static void sample(JNIEnv *env, jobject context,
                    bool skipStartupPrivate = false,
-                   bool skipStartupOuter = false) {
+                   bool skipStartupOuter = false,
+                   bool isBackgroundWorker = false) {
     const uint32_t flags = nmmpProtectionPolicyFlags();
-    NMMP_CHECK_LOG("round=%llu BEGIN groups=18 (environment=10 ART_entries=3 ArtMethod=1 entryOwners=1 callerStack=1 images=2) flags=0x%x native_codes=0:MATCH,1:MISMATCH,-1:UNAVAILABLE,2:NOT_APPLICABLE",
+    NMMP_CHECK_LOG("round=%llu BEGIN groups=20 (environment=12 ART_entries=3 ArtMethod=1 entryOwners=1 callerStack=1 images=2) flags=0x%x native_codes=0:MATCH,1:MISMATCH,-1:UNAVAILABLE,2:NOT_APPLICABLE",
                    (unsigned long long)++gDiagnosticRound, flags);
     NMMP_CHECK_TIMER("RoundTotal");
     NmmpProtectionEvidence evidence = {};
+    bool noNewPrivs = false;
+    const bool auxvTriggered = __atomic_load_n(&gAuxvAccessDetected, __ATOMIC_ACQUIRE) != 0;
     if (flags & NMMP_POLICY_CHECK_ENVIRONMENT) {
         if (!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) {
             NmmpCheckStatus frameworkClasses;
@@ -591,14 +782,17 @@ static void sample(JNIEnv *env, jobject context,
             secondaryPort = nmmpProbeLoopbackPort(27043);
         }
         recordCheck(&evidence, NMMP_CHECK_PORT_SECONDARY, secondaryPort);
+        recordCheck(&evidence, NMMP_CHECK_AUXV_WATCH,
+                    auxvTriggered ? NMMP_CHECK_SIGNAL : NMMP_CHECK_NOT_APPLICABLE);
     }
     if (flags & NMMP_POLICY_CHECK_DEBUG) {
         bool traced = false, javaDebugged = false;
         bool processValid;
         {
             NMMP_CHECK_TIMER("TracerPid");
-            processValid = tracerPid(&traced);
+            processValid = tracerPid(&traced, &noNewPrivs);
         }
+        if (noNewPrivs) __atomic_store_n(&gNoNewPrivsActive, 1u, __ATOMIC_RELEASE);
         bool javaValid;
         {
             NMMP_CHECK_TIMER("JavaDebugger");
@@ -620,8 +814,24 @@ static void sample(JNIEnv *env, jobject context,
             idaPort = nmmpCheckProcNetTcpPort(23946);
         }
         recordCheck(&evidence, NMMP_CHECK_IDA_PORT, idaPort);
-        NMMP_CHECK_LOG("debug tracer_valid=%d tracer=%d java_valid=%d java=%d app_valid=%d app=%d ida=%d",
-                       processValid, traced, javaValid, javaDebugged, gAppDebugValid, gAppDebuggable, (int)idaPort);
+        NmmpCheckStatus timingStatus = static_cast<NmmpCheckStatus>(
+                __atomic_load_n(&gTimingRatioStatus, __ATOMIC_ACQUIRE));
+        if (isBackgroundWorker) {
+            const uint64_t nowTiming = __atomic_load_n(&gLastCheckNanos, __ATOMIC_ACQUIRE);
+            const uint64_t lastTiming = __atomic_load_n(&gLastTimingCheckNanos, __ATOMIC_ACQUIRE);
+            const bool tightened = noNewPrivs || __atomic_load_n(&gNoNewPrivsActive, __ATOMIC_ACQUIRE) != 0;
+            const bool due = lastTiming == 0 || tightened
+                    || (nowTiming >= lastTiming && nowTiming - lastTiming >= UINT64_C(60000000000));
+            if (due) {
+                NMMP_CHECK_TIMER("SyscallTimingRatio");
+                timingStatus = probeSyscallTimingRatio(tightened);
+                __atomic_store_n(&gTimingRatioStatus, timingStatus, __ATOMIC_RELEASE);
+                __atomic_store_n(&gLastTimingCheckNanos, nowTiming ? nowTiming : UINT64_C(1), __ATOMIC_RELEASE);
+            }
+        }
+        recordCheck(&evidence, NMMP_CHECK_TIMING_RATIO, timingStatus);
+        NMMP_CHECK_LOG("debug tracer_valid=%d tracer=%d nonewprivs=%d java_valid=%d java=%d app_valid=%d app=%d ida=%d timing=%d",
+                       processValid, traced, noNewPrivs, javaValid, javaDebugged, gAppDebugValid, gAppDebuggable, (int)idaPort, (int)timingStatus);
     }
 
     // Share one /proc/self/maps and one dl_iterate_phdr snapshot across the entire round.
@@ -728,6 +938,8 @@ static void sample(JNIEnv *env, jobject context,
     }
     const bool initialized = __atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE) != 0;
     const bool fullNative = !initialized
+            || noNewPrivs
+            || auxvTriggered
             || (result.reasons & (NMMP_REASON_ART_ENTRY | NMMP_REASON_ART_RUNTIME_MODIFIED)) != 0;
     NmmpNativeIntegrityResult native;
     {
@@ -786,13 +998,14 @@ static void runCheckOnce(JNIEnv *env) {
                        __atomic_load_n(&gCallerStackStatus, __ATOMIC_ACQUIRE));
         // Native integrity is checked in every background round. The caller
         // never waits for scans, JNI checks or diagnostic file writes.
-        sample(env, nullptr, false, false);
+        sample(env, nullptr, false, false, true);
         const uint64_t finished = monotonicNanos();
         if (finished) __atomic_store_n(&gLastCheckNanos, finished, __ATOMIC_RELEASE);
-        __atomic_store_n(&gClockUnavailable, finished == 0, __ATOMIC_RELEASE);
+        const uint32_t prevClockUnavail = __atomic_exchange_n(&gClockUnavailable, finished == 0, __ATOMIC_ACQ_REL);
+        if (prevClockUnavail != static_cast<uint32_t>(finished == 0)) refreshEncodedPoison();
         NMMP_CHECK_LOG("periodic allowed=%d clock_valid=%d", decision(), finished != 0);
     } else if (!current) {
-        __atomic_store_n(&gClockUnavailable, 1, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gClockUnavailable, 1, __ATOMIC_ACQ_REL) == 0) refreshEncodedPoison();
     }
     if (env && env->ExceptionCheck()) env->ExceptionClear();
 }
@@ -843,7 +1056,7 @@ static void *runCheck(void *) {
 static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
     const uint64_t now = nowHint ? nowHint : monotonicNanos();
     if (!now) {
-        __atomic_store_n(&gClockUnavailable, 1, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gClockUnavailable, 1, __ATOMIC_ACQ_REL) == 0) refreshEncodedPoison();
         return;
     }
     // Stack evidence must come from the business thread, not the worker, and
@@ -862,7 +1075,8 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
                     env->ExceptionClear();
                 }
                 if (stack == NMMP_CHECK_PASS || stack == NMMP_CHECK_SIGNAL) {
-                    __atomic_store_n(&gCallerStackStatus, stack, __ATOMIC_RELEASE);
+                    const int prevStack = __atomic_exchange_n(&gCallerStackStatus, stack, __ATOMIC_ACQ_REL);
+                    if (prevStack != stack) refreshEncodedPoison();
                 }
                 __atomic_store_n(&gLastStackCheckNanos, now, __ATOMIC_RELEASE);
             }
@@ -881,7 +1095,9 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
     const uint64_t current = monotonicNanos();
     if (!current || (!__atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE)
             && current >= completed && current - completed < intervalNanos(current))) {
-        if (!current) __atomic_store_n(&gClockUnavailable, 1, __ATOMIC_RELEASE);
+        if (!current && __atomic_exchange_n(&gClockUnavailable, 1, __ATOMIC_ACQ_REL) == 0) {
+            refreshEncodedPoison();
+        }
         __atomic_store_n(&gSampling, 0, __ATOMIC_RELEASE);
         return;
     }
@@ -946,7 +1162,8 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
         reinterpret_cast<uintptr_t>(vmExecuteToken),
         reinterpret_cast<uintptr_t>(vmInterpretReader),
         reinterpret_cast<uintptr_t>(vmCodecGetSeed),
-        reinterpret_cast<uintptr_t>(nmmpProtectionPoisonMask)
+        reinterpret_cast<uintptr_t>(nmmpProtectionPoisonMask),
+        reinterpret_cast<uintptr_t>(nmmpNativeRunWithHosts)
     };
     uintptr_t protectedEntries[NMMP_ENTRY_GUARD_COUNT];
     for (size_t i = 0; i < NMMP_ENTRY_GUARD_COUNT; ++i) {
@@ -1001,6 +1218,7 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
     __atomic_store_n(&gClockUnavailable, completed == 0, __ATOMIC_RELEASE);
     __atomic_store_n(&nmmpProtectionEntryGuard.completed, completed, __ATOMIC_RELEASE);
     __atomic_store_n(&nmmpProtectionEntryGuard.baseline, baseline, __ATOMIC_RELEASE);
+    refreshEncodedPoison(completed);
     const bool allowed = (!env || !env->ExceptionCheck()) && decision();
     if (allowed && env) {
         // Freeze the private shuffled JNI vtable before publishing readiness.
@@ -1009,7 +1227,7 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
     __atomic_store_n(&gInitialized, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&nmmpProtectionEntryGuard.ready, 1, __ATOMIC_RELEASE);
     if (allowed && (nmmpProtectionPolicyFlags() & NMMP_POLICY_ENFORCE)) {
-        nmmpStartProcMemWatcher(nmmpProtectionMarkIntegrityFailure);
+        nmmpStartProcMemWatcher(nmmpProtectionMarkIntegrityFailure, &gAuxvAccessDetected);
     }
     NMMP_CHECK_LOG("startup interval_ms=5000 allowed=%d", allowed);
     return allowed;
@@ -1112,17 +1330,8 @@ extern "C" uint64_t nmmpProtectionPoisonMask(void) {
     if (__atomic_load_n(&nmmpProtectionEntryGuard.failed, __ATOMIC_ACQUIRE) || !integrityLatchReady()) {
         return UINT64_C(0x9e3779b97f4a7c15);
     }
-    NmmpProtectionState state;
-    uint32_t reasons;
-    if (!loadDecision(&state, &reasons)) {
-        return UINT64_C(0x517cc1b727220a95);
-    }
-    const uint32_t flags = nmmpProtectionPolicyFlags();
-    if (state == NMMP_PROTECTION_INTEGRITY_FAILURE
-            || ((flags & NMMP_POLICY_ENFORCE) && state == NMMP_PROTECTION_SUSPICIOUS)) {
-        const uint64_t mask = UINT64_C(0x9e3779b97f4a7c15) ^ (static_cast<uint64_t>(reasons) << 17U)
-                ^ UINT64_C(0x517cc1b727220a95);
-        return mask ? mask : UINT64_C(0x9e3779b97f4a7c15);
-    }
-    return 0;
+    const uint64_t pad = __atomic_load_n(&gPoisonPad, __ATOMIC_ACQUIRE);
+    const uint64_t encoded = __atomic_load_n(&gEncodedPoison, __ATOMIC_ACQUIRE);
+    if (!pad) return UINT64_C(0x517cc1b727220a95);
+    return encoded ^ pad;
 }

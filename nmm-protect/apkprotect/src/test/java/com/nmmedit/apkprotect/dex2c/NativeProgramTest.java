@@ -235,6 +235,40 @@ public class NativeProgramTest {
         assertTrue(structures.size() >= 12);
     }
 
+    @Test public void policyProgramPolymorphismAndHostCallBoundaries() throws Exception {
+        Set<String> structures = new HashSet<>();
+        final long pad = 0x517cc1b727220a95L;
+        final long nonce = 0x0f1e2d3c4b5a6978L;
+        for (int seed = 0; seed < 20; ++seed) {
+            NativeProgram.Program p = NativeProgram.policy(77, new Random(seed));
+            byte[] plain = new MethodCodec(p.key).transform(p.code, 0, DOMAIN);
+            for (int offset = 0; offset < plain.length; offset += INSTRUCTION_BYTES) {
+                int semantic = -1;
+                for (int op = 0; op < p.opcodes.length; ++op) {
+                    if (p.opcodes[op] == plain[offset]) { semantic = op; break; }
+                }
+                assertTrue(semantic >= 0);
+                plain[offset] = (byte) semantic;
+            }
+            structures.add(Arrays.toString(plain));
+            NativeProgram.Result clean = NativeProgram.run(p, new long[]{77, pad, nonce}, 2, (s, a, b) -> a ^ b);
+            assertTrue(clean.success);
+            assertEquals(pad, clean.value);
+            NativeProgram.Result tampered = NativeProgram.run(p, new long[]{77, pad, nonce}, 2,
+                    (s, a, b) -> (a ^ b) ^ (s == 0 ? 2L : 0L));
+            assertTrue(tampered.success);
+            assertNotEquals(0L, tampered.value ^ pad);
+            // Missing host table or insufficient slots must fail closed during pre-validation.
+            assertFalse(NativeProgram.run(p, new long[]{77, pad, nonce}).success);
+            assertFalse(NativeProgram.run(p, new long[]{77, pad, nonce}, 1, (s, a, b) -> a ^ b).success);
+        }
+        assertTrue(structures.size() >= 12);
+        StringWriter combined = new StringWriter();
+        NativeProgram.writeConfigHeader(combined, 77);
+        assertTrue(combined.toString().contains("NMMP_ROOT_PROGRAM"));
+        assertTrue(combined.toString().contains("NMMP_POLICY_PROGRAM"));
+    }
+
     private static String hex(byte[] bytes) {
         StringBuilder text = new StringBuilder();
         for (byte value : bytes) text.append(String.format(Locale.ROOT, "%02x", value & 255));

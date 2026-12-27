@@ -17,10 +17,12 @@
 #define NMMP_CHECK_IDA_PORT UINT32_C(1024)
 #define NMMP_CHECK_ART_DEBUGGER UINT32_C(2048)
 #define NMMP_CHECK_APP_ENV UINT32_C(4096)
+#define NMMP_CHECK_TIMING_RATIO UINT32_C(8192)
+#define NMMP_CHECK_AUXV_WATCH UINT32_C(16384)
 #define NMMP_CHECK_INJECTION_ENV (NMMP_CHECK_THREADS | NMMP_CHECK_PORT_PRIMARY | NMMP_CHECK_PORT_SECONDARY | NMMP_CHECK_FRAMEWORK_CLASSES)
-#define NMMP_CHECK_GENERAL_ENV (NMMP_CHECK_PACKAGE_CREATOR | NMMP_CHECK_APP_ENV)
+#define NMMP_CHECK_GENERAL_ENV (NMMP_CHECK_PACKAGE_CREATOR | NMMP_CHECK_APP_ENV | NMMP_CHECK_AUXV_WATCH)
 #define NMMP_CHECK_ENVIRONMENT_ALL (NMMP_CHECK_INJECTION_ENV | NMMP_CHECK_GENERAL_ENV)
-#define NMMP_CHECK_DEBUG_ALL (NMMP_CHECK_TRACER | NMMP_CHECK_JAVA_DEBUG | NMMP_CHECK_APP_DEBUG | NMMP_CHECK_IDA_PORT | NMMP_CHECK_ART_DEBUGGER)
+#define NMMP_CHECK_DEBUG_ALL (NMMP_CHECK_TRACER | NMMP_CHECK_JAVA_DEBUG | NMMP_CHECK_APP_DEBUG | NMMP_CHECK_IDA_PORT | NMMP_CHECK_ART_DEBUGGER | NMMP_CHECK_TIMING_RATIO)
 
 typedef struct {
     uint32_t valid;
@@ -92,6 +94,28 @@ static inline bool nmmpProtectionAllowState(uint32_t policyFlags,
     if (state == NMMP_PROTECTION_INTEGRITY_FAILURE) return false;
     return !(policyFlags & NMMP_POLICY_ENFORCE)
            || state != NMMP_PROTECTION_SUSPICIOUS;
+}
+
+// Evaluates 3 interleaved open/close timing batches (/proc/self/status vs /proc/cpuinfo).
+// Taking the minimum ratio across all 3 batches prevents single-batch scheduler spikes from
+// causing false positives, while consistently catching kernel/seccomp status interception.
+// Returns 0=PASS, 1=SIGNAL, 3=NOT_APPLICABLE (matching NmmpCheckStatus).
+static inline unsigned nmmpEvaluateSyscallTimingRatio(
+        const uint64_t statusNanos[3],
+        const uint64_t cpuinfoNanos[3],
+        bool tightened) {
+    if (!statusNanos || !cpuinfoNanos) return 3u;
+    const uint64_t minStatusFloor = tightened ? UINT64_C(1500000) : UINT64_C(2000000);
+    const uint64_t ratioThreshold = tightened ? UINT64_C(8) : UINT64_C(16);
+    uint64_t minRatio = UINT64_MAX;
+    uint64_t minStatus = UINT64_MAX;
+    for (unsigned i = 0; i < 3u; ++i) {
+        if (statusNanos[i] == 0 || cpuinfoNanos[i] == 0) return 3u;
+        const uint64_t ratio = statusNanos[i] / cpuinfoNanos[i];
+        if (ratio < minRatio) minRatio = ratio;
+        if (statusNanos[i] < minStatus) minStatus = statusNanos[i];
+    }
+    return (minRatio >= ratioThreshold && minStatus >= minStatusFloor) ? 1u : 0u;
 }
 
 #endif

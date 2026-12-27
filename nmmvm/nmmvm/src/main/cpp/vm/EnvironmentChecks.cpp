@@ -303,8 +303,10 @@ static pthread_t gMemWatchThread;
 static bool gMemWatchRunning = false;
 static bool gMemWatchStopping = false;
 static int gMemWatchInotifyFd = -1;
+static int gMemWatchAuxvWd = -1;
 static int gMemWatchStopPipe[2] = {-1, -1};
 static void (*gMemWatchCallback)(void) = nullptr;
+static volatile uint32_t *gMemWatchAuxvFlag = nullptr;
 
 static void closeMemWatchFdsLocked(void) {
 #if defined(__aarch64__)
@@ -317,15 +319,19 @@ static void closeMemWatchFdsLocked(void) {
     if (gMemWatchStopPipe[1] >= 0) close(gMemWatchStopPipe[1]);
 #endif
     gMemWatchInotifyFd = -1;
+    gMemWatchAuxvWd = -1;
     gMemWatchStopPipe[0] = -1;
     gMemWatchStopPipe[1] = -1;
     gMemWatchCallback = nullptr;
+    gMemWatchAuxvFlag = nullptr;
 }
 
 static void *procMemWatchLoop(void *) {
     const int inotifyFd = gMemWatchInotifyFd;
+    const int auxvWd = gMemWatchAuxvWd;
     const int stopFd = gMemWatchStopPipe[0];
     void (*const cb)(void) = gMemWatchCallback;
+    volatile uint32_t *const auxvFlag = gMemWatchAuxvFlag;
 
     struct pollfd fds[2];
     fds[0].fd = inotifyFd;
@@ -334,6 +340,7 @@ static void *procMemWatchLoop(void *) {
     fds[1].events = POLLIN;
 
     bool triggered = false;
+    bool auxvSeen = false;
     for (;;) {
         fds[0].revents = 0;
         fds[1].revents = 0;
@@ -367,8 +374,15 @@ static void *procMemWatchLoop(void *) {
                 while (offset + static_cast<ssize_t>(sizeof(struct inotify_event)) <= n) {
                     const auto *ev = reinterpret_cast<const struct inotify_event *>(eventBuf + offset);
                     if (ev->mask & (IN_OPEN | IN_ACCESS)) {
-                        triggered = true;
-                        break;
+                        if (auxvWd >= 0 && ev->wd == auxvWd) {
+                            if (!auxvSeen) {
+                                auxvSeen = true;
+                                if (auxvFlag) __atomic_store_n(auxvFlag, 1u, __ATOMIC_RELEASE);
+                            }
+                        } else {
+                            triggered = true;
+                            break;
+                        }
                     }
                     offset += static_cast<ssize_t>(sizeof(struct inotify_event) + ev->len);
                 }
@@ -420,9 +434,10 @@ NmmpCheckStatus nmmpCheckProcNetTcpPort(uint16_t port) {
     return NMMP_CHECK_NOT_APPLICABLE;
 }
 
-void nmmpStartProcMemWatcher(void (*onTamper)(void)) {
+void nmmpStartProcMemWatcher(void (*onTamper)(void), volatile uint32_t *auxvFlag) {
 #if !defined(__ANDROID__) || !defined(__aarch64__)
     (void)onTamper;
+    (void)auxvFlag;
     return;
 #else
     if (!onTamper) return;
@@ -445,7 +460,7 @@ void nmmpStartProcMemWatcher(void (*onTamper)(void)) {
         pthread_mutex_unlock(&gMemWatchLock);
         return;
     }
-    // XOR 0x5a: "/proc/%d/mem", "/proc/%d/pagemap", "/proc/%d/task/%d/mem"
+    // XOR 0x5a: "/proc/%d/mem", "/proc/%d/pagemap", "/proc/%d/task/%d/mem", "/proc/%d/auxv"
     static const volatile uint8_t kMemFmt[] = {
             0x75,0x2a,0x28,0x35,0x39,0x75,0x7f,0x3e,0x75,0x37,0x3f,0x37
     };
@@ -456,9 +471,13 @@ void nmmpStartProcMemWatcher(void (*onTamper)(void)) {
             0x75,0x2a,0x28,0x35,0x39,0x75,0x7f,0x3e,0x75,0x2e,0x3b,0x29,0x31,0x75,0x7f,0x3e,
             0x75,0x37,0x3f,0x37
     };
+    static const volatile uint8_t kAuxvFmt[] = {
+            0x75,0x2a,0x28,0x35,0x39,0x75,0x7f,0x3e,0x75,0x3b,0x2f,0x22,0x2c
+    };
     char fmt[32];
     char watchPath[80];
     unsigned watched = 0;
+    int auxvWd = -1;
 
     decodeText(kMemFmt, sizeof(kMemFmt), fmt);
     std::snprintf(watchPath, sizeof(watchPath), fmt, static_cast<int>(pid));
@@ -478,6 +497,17 @@ void nmmpStartProcMemWatcher(void (*onTamper)(void)) {
         if (nmmpRawInotifyAddWatch(inotifyFd, watchPath, IN_OPEN | IN_ACCESS) >= 0) ++watched;
     }
     std::memset(watchPath, 0, sizeof(watchPath));
+
+    if (auxvFlag) {
+        decodeText(kAuxvFmt, sizeof(kAuxvFmt), fmt);
+        std::snprintf(watchPath, sizeof(watchPath), fmt, static_cast<int>(pid));
+        const long wd = nmmpRawInotifyAddWatch(inotifyFd, watchPath, IN_OPEN | IN_ACCESS);
+        if (wd >= 0) {
+            auxvWd = static_cast<int>(wd);
+            ++watched;
+        }
+        std::memset(watchPath, 0, sizeof(watchPath));
+    }
     std::memset(fmt, 0, sizeof(fmt));
 
     if (!watched) {
@@ -492,9 +522,11 @@ void nmmpStartProcMemWatcher(void (*onTamper)(void)) {
         return;
     }
     gMemWatchInotifyFd = inotifyFd;
+    gMemWatchAuxvWd = auxvWd;
     gMemWatchStopPipe[0] = stopPipe[0];
     gMemWatchStopPipe[1] = stopPipe[1];
     gMemWatchCallback = onTamper;
+    gMemWatchAuxvFlag = auxvFlag;
     if (pthread_create(&gMemWatchThread, nullptr, procMemWatchLoop, nullptr) == 0) {
         gMemWatchRunning = true;
     } else {

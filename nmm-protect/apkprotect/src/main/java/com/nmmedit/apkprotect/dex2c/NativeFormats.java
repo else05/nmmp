@@ -7,8 +7,9 @@ public final class NativeFormats {
     public static final int MAX_INSTRUCTIONS = 256;
     public static final int MAX_STEPS = 1024;
     public static final int REGISTERS = 16;
+    public static final int MAX_HOSTS = 16;
     public static final int DOMAIN = 1314278705;
-    public static final int OP_COUNT = 14;
+    public static final int OP_COUNT = 15;
     public static final int OFFSET_OP = 0;
     public static final int OFFSET_DST = 1;
     public static final int OFFSET_A = 2;
@@ -35,6 +36,7 @@ public final class NativeFormats {
     public static final int JULT = 11;
     public static final int JMP = 12;
     public static final int RETURN = 13;
+    public static final int CALL_HOST = 14;
     public static final int VALUE_REGISTER = 0;
     public static final int STATUS_REGISTER = 1;
     public static final int SUCCESS_STATUS = 1;
@@ -55,6 +57,7 @@ public final class NativeFormats {
             case JULT: return 22;
             case JMP: return 16;
             case RETURN: return 0;
+            case CALL_HOST: return 23;
             default: return -1;
         }
     }

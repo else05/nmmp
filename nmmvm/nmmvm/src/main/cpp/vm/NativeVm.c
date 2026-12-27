@@ -11,7 +11,8 @@ static uint64_t mix(uint64_t x) {
     return x ^ (x >> 31);
 }
 typedef struct { uint64_t imm; uint16_t target; uint8_t op, dst, a, b; } Instruction;
-static bool fetch(const NmmpNativeProgram *p, uint32_t pc, uint32_t inputs, Instruction *i) {
+static bool fetch(const NmmpNativeProgram *p, uint32_t pc, uint32_t inputs,
+                  uint32_t hostCount, Instruction *i) {
     uint8_t bytes[NMMP_NATIVE_INSTRUCTION_BYTES];
     const uint32_t position = pc * NMMP_NATIVE_INSTRUCTION_BYTES;
     for (unsigned block = 0; block < 2; ++block) {
@@ -40,19 +41,30 @@ static bool fetch(const NmmpNativeProgram *p, uint32_t pc, uint32_t inputs, Inst
         case NMMP_NATIVE_JMP: valid = !i->dst && !i->a && !i->b && !i->imm
                 && i->target < p->size / NMMP_NATIVE_INSTRUCTION_BYTES; break;
         case NMMP_NATIVE_RETURN: valid = !i->dst && !i->a && !i->b && !i->imm && !i->target; break;
+        case NMMP_NATIVE_CALL_HOST: valid = !i->imm && i->target < hostCount; break;
         default: valid = false;
     }
     wipe(bytes, sizeof(bytes));
     return valid;
 }
 
-bool nmmpNativeRun(const NmmpNativeProgram *p, const uint64_t *inputs,
-                   uint32_t inputCount, uint64_t *output) {
+bool nmmpNativeRunWithHosts(const NmmpNativeProgram *p, const uint64_t *inputs,
+                            uint32_t inputCount, const NmmpNativeHostTable *hosts,
+                            uint64_t *output) {
     if (!output) return false;
     *output = NMMP_NATIVE_FAILURE_VALUE;
     if (!p || !p->code || !p->size || p->size % NMMP_NATIVE_INSTRUCTION_BYTES
             || p->size / NMMP_NATIVE_INSTRUCTION_BYTES > NMMP_NATIVE_MAX_INSTRUCTIONS
             || inputCount > NMMP_NATIVE_REGISTERS || (inputCount && !inputs)) return false;
+    uint32_t hostCount = 0;
+    if (hosts) {
+        if (hosts->count > NMMP_NATIVE_MAX_HOSTS
+                || (hosts->count && !hosts->maskedEntries)
+                || ((hosts->codeStart || hosts->codeEnd) && hosts->codeStart >= hosts->codeEnd)) {
+            return false;
+        }
+        hostCount = hosts->count;
+    }
     for (unsigned i = 0; i < NMMP_NATIVE_OP_COUNT; ++i)
         for (unsigned j = 0; j < i; ++j) if (p->opcodes[i] == p->opcodes[j]) return false;
     uint32_t hash = UINT32_C(0x811c9dc5);
@@ -63,10 +75,10 @@ bool nmmpNativeRun(const NmmpNativeProgram *p, const uint64_t *inputs,
     bool result = false;
     const uint32_t count = p->size / NMMP_NATIVE_INSTRUCTION_BYTES;
     for (uint32_t pc = 0; pc < count; ++pc)
-        if (!fetch(p, pc, inputCount, &instruction)) goto cleanup;
+        if (!fetch(p, pc, inputCount, hostCount, &instruction)) goto cleanup;
     uint32_t pc = 0;
     for (unsigned step = 0; step < NMMP_NATIVE_MAX_STEPS; ++step) {
-        if (pc >= count || !fetch(p, pc, inputCount, &instruction)) goto cleanup;
+        if (pc >= count || !fetch(p, pc, inputCount, hostCount, &instruction)) goto cleanup;
         ++pc;
         const uint8_t dst = instruction.dst, a = instruction.a, b = instruction.b;
         switch (instruction.op) {
@@ -84,6 +96,22 @@ bool nmmpNativeRun(const NmmpNativeProgram *p, const uint64_t *inputs,
                 regs[dst] = instruction.op == NMMP_NATIVE_SHL ? regs[a] << regs[b] : regs[a] >> regs[b]; break;
             case NMMP_NATIVE_JULT: if (regs[a] < regs[b]) pc = instruction.target; break;
             case NMMP_NATIVE_JMP: pc = instruction.target; break;
+            case NMMP_NATIVE_CALL_HOST: {
+                if (!hosts || instruction.target >= hosts->count) goto cleanup;
+                uintptr_t fnAddr = hosts->maskedEntries[instruction.target]
+                        ^ nmmpNativeHostSlotMask(hosts->mask, instruction.target);
+                const bool bounded = fnAddr != 0
+                        && (hosts->codeStart >= hosts->codeEnd
+                            || (fnAddr >= hosts->codeStart && fnAddr < hosts->codeEnd));
+                if (!bounded) {
+                    wipe(&fnAddr, sizeof(fnAddr));
+                    goto cleanup;
+                }
+                NmmpNativeHostFn fn = (NmmpNativeHostFn)fnAddr;
+                wipe(&fnAddr, sizeof(fnAddr));
+                regs[dst] = fn(hosts->ctx, regs[a], regs[b]);
+                break;
+            }
             case NMMP_NATIVE_RETURN:
                 result = regs[NMMP_NATIVE_STATUS_REGISTER] == NMMP_NATIVE_SUCCESS_STATUS;
                 if (result) *output = regs[NMMP_NATIVE_VALUE_REGISTER];
@@ -94,4 +122,9 @@ bool nmmpNativeRun(const NmmpNativeProgram *p, const uint64_t *inputs,
 cleanup:
     wipe(regs, sizeof(regs)); wipe(&instruction, sizeof(instruction));
     return result;
+}
+
+bool nmmpNativeRun(const NmmpNativeProgram *p, const uint64_t *inputs,
+                   uint32_t inputCount, uint64_t *output) {
+    return nmmpNativeRunWithHosts(p, inputs, inputCount, NULL, output);
 }

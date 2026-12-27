@@ -46,6 +46,7 @@ long nmmpRawOpenAt(int, const char *path, int, unsigned int) {
     ++opens;
     return !std::strcmp(path, "/proc/self/status") ? 43 : 42;
 }
+static std::string statusText = "TracerPid: 0\n";
 long nmmpRawRead(int fd, void *buffer, size_t size) {
     if (pauseRead) {
         std::unique_lock<std::mutex> lock(mutex);
@@ -53,8 +54,7 @@ long nmmpRawRead(int fd, void *buffer, size_t size) {
         changed.notify_all();
         changed.wait(lock, [] { return resumeRead; });
     }
-    static const std::string status = "TracerPid: 0\n";
-    const std::string &source = fd == 43 ? status : contents;
+    const std::string &source = fd == 43 ? statusText : contents;
     const size_t count = source.size() - position < size ? source.size() - position : size;
     std::memcpy(buffer, source.data() + position, count);
     position += count;
@@ -151,7 +151,10 @@ NmmpCheckStatus nmmpCheckProcNetTcpPort(uint16_t port) {
     if (port != 23946) std::abort();
     return idaPortResult;
 }
-void nmmpStartProcMemWatcher(void (*)(void)) {}
+static volatile uint32_t *capturedAuxvFlag = nullptr;
+void nmmpStartProcMemWatcher(void (*)(void), volatile uint32_t *auxvFlag) {
+    capturedAuxvFlag = auxvFlag;
+}
 void nmmpStopProcMemWatcher(void) {}
 extern "C" uint32_t nmmpProtectionPolicyFlags(void) { return policyFlags; }
 extern "C" uint32_t nmmpProtectionRecheckMillis(void) { return 5000; }
@@ -601,6 +604,41 @@ int main(int argc, char **argv) {
         check(nmmpProtectionLastReasons() & NMMP_REASON_DEBUG);
         check(markerPresent);
         check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "poison-zero-tamper")) {
+        policyFlags = NMMP_POLICY_CHECK_MAPS | NMMP_POLICY_ENFORCE;
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(nmmpProtectionPoisonMask() == 0);
+        // Zeroing gEncodedPoison in RAM must fail-closed into a non-zero scramble mask.
+        __atomic_store_n(&gEncodedPoison, UINT64_C(0), __ATOMIC_RELEASE);
+        check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "auxv-watch-signal")) {
+        threadNamesResult = NMMP_CHECK_PASS;
+        policyFlags = NMMP_POLICY_CHECK_ENVIRONMENT | NMMP_POLICY_ENFORCE;
+        check(nmmpProtectionPolicyInitialize(nullptr, nullptr));
+        check(capturedAuxvFlag != nullptr);
+        check(nmmpProtectionPoisonMask() == 0);
+        __atomic_store_n(capturedAuxvFlag, 1u, __ATOMIC_RELEASE);
+        testNow += UINT64_C(5000000000);
+        check(!allowCallWait(nullptr));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_ENVIRONMENT);
+        // auxv access must escalate to full native check without permanent blacklisting.
+        check(nativeShardChecks == 0 && nativeChecks == 2);
+        check(!markerPresent);
+        check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "nonewprivs-escalates-full-native")) {
+        statusText = "TracerPid:\t0\nNoNewPrivs:\t1\n";
+        policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
+        check(nmmpProtectionPolicyInitialize(&environment, nullptr));
+        // Standalone NoNewPrivs: 1 must not false-positive block, signal DEBUG, or blacklist.
+        check(nmmpProtectionLastState() != NMMP_PROTECTION_SUSPICIOUS);
+        check((nmmpProtectionLastReasons() & NMMP_REASON_DEBUG) == 0);
+        check(!markerPresent);
+        check(nmmpProtectionPoisonMask() == 0);
+        // Periodic round must escalate to full native check instead of sharded check.
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        check(nativeShardChecks == 0 && nativeChecks == 2);
+        check(!markerPresent);
     } else {
         return 2;
     }

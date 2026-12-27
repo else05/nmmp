@@ -58,7 +58,7 @@ if (NMMP_POLICY_RUNTIME_TESTS)
     enable_language(CXX)
     find_package(JNI REQUIRED)
     find_package(Threads REQUIRED)
-    add_executable(policy_runtime_test policy_runtime_test.cpp "${NMMP_VM_SOURCE}/ProcessMaps.cpp")
+    add_executable(policy_runtime_test policy_runtime_test.cpp "${NMMP_VM_SOURCE}/ProcessMaps.cpp" "${NMMP_VM_SOURCE}/NativeVm.c")
     target_include_directories(policy_runtime_test PRIVATE "${NMMP_VM_SOURCE}" "${NMMP_VM_SOURCE}/include" ${JNI_INCLUDE_DIRS})
     target_compile_features(policy_runtime_test PRIVATE cxx_std_11)
     target_link_libraries(policy_runtime_test PRIVATE Threads::Threads)
@@ -66,7 +66,8 @@ if (NMMP_POLICY_RUNTIME_TESTS)
             jni-pending jni-method-error jni-call-error app-debug-retained native-mismatch native-unavailable environment-startup
             clock-startup clock-periodic clock-acquired clock-completion art-diagnostic caller-stack stack-not-starved observe-marker-allowed art-debug-preserved
             blacklist-injection blacklist-integrity blacklist-jni-table
-            status-mmap-spoof ida-port-blacklist art-debugger-blacklist app-env-no-brick)
+            status-mmap-spoof ida-port-blacklist art-debugger-blacklist app-env-no-brick
+            poison-zero-tamper auxv-watch-signal nonewprivs-escalates-full-native)
         add_test(NAME protection_policy_runtime_${CASE} COMMAND policy_runtime_test ${CASE})
         set_tests_properties(protection_policy_runtime_${CASE} PROPERTIES TIMEOUT 10)
     endforeach ()

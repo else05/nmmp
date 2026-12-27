@@ -5,8 +5,9 @@
     "MAX_INSTRUCTIONS": 256,
     "MAX_STEPS": 1024,
     "REGISTERS": 16,
+    "MAX_HOSTS": 16,
     "DOMAIN": 1314278705,
-    "OP_COUNT": 14
+    "OP_COUNT": 15
   },
   "fields": {"OP": 0, "DST": 1, "A": 2, "B": 3, "IMM": 4, "TARGET": 12, "RESERVED": 14},
   "usedFieldBits": {"DST": 1, "A": 2, "B": 4, "IMM": 8, "TARGET": 16},
@@ -24,13 +25,15 @@
     {"name": "SHR", "fields": ["DST", "A", "B"]},
     {"name": "JULT", "fields": ["A", "B", "TARGET"]},
     {"name": "JMP", "fields": ["TARGET"]},
-    {"name": "RETURN", "fields": []}
+    {"name": "RETURN", "fields": []},
+    {"name": "CALL_HOST", "fields": ["DST", "A", "B", "TARGET"]}
   ],
   "return": {"valueRegister": 0, "statusRegister": 1, "successStatus": 1, "failureValue": 0},
   "rules": [
     "All instructions, including unreachable instructions, are validated before execution.",
-    "Unused fields and reserved bytes must be zero; targets are instruction indices.",
+    "Unused fields and reserved bytes must be zero; targets are instruction indices or host slot indices for CALL_HOST.",
     "Input count is at most REGISTERS. LOAD_INPUT A is an input index; other A/B are register indices.",
+    "CALL_HOST requires a host table with target < hostCount <= MAX_HOSTS and passes (regs[A], regs[B]) -> regs[DST].",
     "SHL/SHR require the runtime shift register to be at most 63. JULT compares unsigned u64.",
     "Program encoding is MethodCodec(programKey), id=0, DOMAIN; positions are absolute program byte offsets.",
     "The trusted FNV-1a checksum covers encoded program bytes. Opcode table entries are unique bytes."

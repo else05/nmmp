@@ -39,7 +39,8 @@ extern "C" jvalue vmInterpretReader(JNIEnv *, const vmCode *, const vmResolver *
                 case 2: case 3: {
                     uint32_t start = pc;
                     while (start && kind(start) != 1) --start;
-                    assert(reader->operand(start, pc - start) == word); break;
+                    assert((kind(pc) == 3 ? reader->wideOperand(start, pc - start)
+                                          : reader->operand(start, pc - start)) == word); break;
                 }
                 case 4: assert(reader->payload16(pc) == word); break;
                 default: assert(false);
@@ -104,15 +105,14 @@ static void transformReader(std::vector<uint8_t> &b, uint64_t seed, uint32_t dom
     }
 }
 static std::vector<uint8_t> fixture() {
-    const uint32_t mapOff = 128;
-    const uint32_t boundOff = mapOff + MAP_BYTES;
-    const uint32_t dataOff = boundOff + 1;
+    const uint32_t mapOff = HEADER + 8 + RECORD;
+    const uint32_t dataOff = mapOff + MAP_BYTES;
     const uint32_t totalSize = dataOff + 4;
-    std::vector<uint8_t> blob(totalSize), rows(MAP_BYTES), bounds = {0x21}, r(56);
-    memcpy(blob.data(), "VMOD0004", 8);
-    put32(blob, 8, 4); put32(blob, 12, ROW_COUNT); put32(blob, 16, 9); put32(blob, 20, 1);
-    put32(blob, 24, 64); put32(blob, 28, mapOff); put32(blob, 32, boundOff);
-    put32(blob, 36, 1); put32(blob, 40, dataOff); put32(blob, 44, totalSize);
+    std::vector<uint8_t> blob(totalSize), rows(MAP_BYTES), r(RECORD);
+    memcpy(blob.data(), "VMOD0005", 8);
+    put32(blob, 8, 5); put32(blob, 12, ROW_COUNT); put32(blob, 16, 9); put32(blob, 20, 1);
+    put32(blob, 24, HEADER); put32(blob, 28, mapOff); put32(blob, 32, 0);
+    put32(blob, 36, 0); put32(blob, 40, dataOff); put32(blob, 44, totalSize);
     put64(blob, 48, 77); put32(blob, 64, 0xfedcba98); put32(blob, 68, 72);
     uint64_t seed = mix(ROOT ^ UINT64_C(0x9e3779b97f4a7c15) ^ (UINT64_C(2) << 32));
     unsigned row = seed & (ROW_COUNT - 1u);
@@ -125,17 +125,17 @@ static std::vector<uint8_t> fixture() {
     transformReader(fetch, seed, 1); transformReader(operand, seed, 2);
     code[0] = fetch[0]; code[1] = fetch[1]; code[2] = operand[2]; code[3] = operand[3];
     put32(r, 0, 1); put32(r, 12, 2); put32(r, 20, dataOff); put32(r, 24, 4);
-    put32(r, 28, totalSize); put32(r, 40, 1); put32(r, 44, row); put32(r, 48, 4);
-    put32(r, 52, vmCodecHash(r.data(), 52));
-    transform(r, ROOT, 0xfedcba98, 6); transform(rows, ROOT, 9, 7); transform(bounds, ROOT, 9, 8);
+    put32(r, 28, totalSize); put32(r, 36, row); put32(r, 40, 5);
+    put32(r, 44, vmCodecHash(r.data(), 44));
+    transform(r, ROOT, 0xfedcba98, 6); transform(rows, ROOT, 9, 7);
     std::copy(r.begin(), r.end(), blob.begin() + 72);
     std::copy(rows.begin(), rows.end(), blob.begin() + mapOff);
-    blob[boundOff] = bounds[0]; std::copy(code.begin(), code.end(), blob.begin() + dataOff);
+    std::copy(code.begin(), code.end(), blob.begin() + dataOff);
     return blob;
 }
 static void destroy(vmDemandModule &m) {
     if (m.context) {
-        size_t size = sizeof(Context) + static_cast<const Context *>(m.context)->boundaryBytes;
+        size_t size = sizeof(Context);
         void *p = const_cast<void *>(m.context);
         assert(!mprotect(p, size, PROT_READ | PROT_WRITE)); wipe(p, size); munmap(p, size);
     }
@@ -193,23 +193,23 @@ int main(int argc, char **argv) {
     vmExecuteToken(&env, &module, 0xfedcba98, regs, flags, 2, &resolver); assert(pending); pending = false;
     blob[72] ^= 1; destroy(module);
     // Each corrupted byte must be rejected by the trusted whole-blob checksum.
-    // Test header, directory, record, map edges/interior, boundaries and code bytes.
-    for (size_t i = 0; i < blob.size(); i += (i >= 160 && i + 32 < 128 + MAP_BYTES ? 127 : 1)) {
+    // Test header, directory, record, map edges/interior and code bytes.
+    for (size_t i = 0; i < blob.size(); i += (i >= 152 && i + 32 < 120 + MAP_BYTES ? 127 : 1)) {
         auto bad = blob; bad[i] ^= 1;
         vmDemandModule m = NMMP_DEMAND_MODULE_INIT(bad.data(), uint32_t(bad.size()), vmCodecHash(blob.data(), blob.size()), 9, 77);
         assert(!vmPrepareDemandModule(&env, &m) && pending && m.init.state == 3); pending = false;
         m.blob = blob.data(); assert(!vmPrepareDemandModule(&env, &m)); pending = false; destroy(m);
     }
     // Recomputed outer checksum cannot legitimize bad header fields or encoded records.
-    for (unsigned p : {8u,12u,16u,20u,24u,28u,32u,36u,40u,44u,48u,56u,60u,68u,72u,128u,128u + MAP_BYTES}) {
+    for (unsigned p : {8u,12u,16u,20u,24u,28u,32u,36u,40u,44u,48u,56u,60u,68u,72u,120u}) {
         auto bad = blob; bad[p] ^= 0x80;
         vmDemandModule m = NMMP_DEMAND_MODULE_INIT(bad.data(), uint32_t(bad.size()), vmCodecHash(bad.data(), bad.size()), 9, 77);
         assert(!vmPrepareDemandModule(&env, &m) && pending); pending = false; destroy(m);
     }
     // Record bounds/row checks are independent of both consistency hashes.
-    for (unsigned p : {12u,16u,20u,24u,28u,32u,36u,40u,44u,48u}) {
-        auto bad = blob; std::vector<uint8_t> r(bad.begin() + 72, bad.begin() + 128);
-        transform(r, ROOT, 0xfedcba98, 6); put32(r, p, 0xffffffff); put32(r, 52, vmCodecHash(r.data(), 52));
+    for (unsigned p : {12u,16u,20u,24u,28u,32u,36u,40u}) {
+        auto bad = blob; std::vector<uint8_t> r(bad.begin() + 72, bad.begin() + 72 + RECORD);
+        transform(r, ROOT, 0xfedcba98, 6); put32(r, p, 0xffffffff); put32(r, 44, vmCodecHash(r.data(), 44));
         transform(r, ROOT, 0xfedcba98, 6); std::copy(r.begin(), r.end(), bad.begin() + 72);
         vmDemandModule m = NMMP_DEMAND_MODULE_INIT(bad.data(), uint32_t(bad.size()), vmCodecHash(bad.data(), bad.size()), 9, 77);
         assert(!vmPrepareDemandModule(&env, &m) && pending); pending = false; destroy(m);

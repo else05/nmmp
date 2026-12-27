@@ -156,6 +156,7 @@ static const char kSpacing[] = "            ";
     nmmpTakeDecodedWordValue(word); })
 #endif
 #define FETCH(_offset) READ_CHECK((_offset) == 0 ? reader.instruction(pc) : reader.operand(pc, (_offset)))
+#define FETCH_WIDE(_offset) READ_CHECK(reader.wideOperand(pc, (_offset)))
 #define FETCH_NEXT(_offset) READ_CHECK(reader.instruction(int64_t(pc) + (_offset)))
 
 /*
@@ -1379,7 +1380,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
 /* File: c/OP_CONST_WIDE_16.cpp */
     HANDLE_OPCODE(OP_CONST_WIDE_16 /*vAA, #+BBBB*/)
     vdst = INST_AA(inst);
-    vsrc1 = FETCH(1);
+    vsrc1 = FETCH_WIDE(1);
     ILOGV("|const-wide/16 v%d,#0x%04x", vdst, (s2) vsrc1);
     SET_REGISTER_WIDE(vdst, (s2) vsrc1);
     FINISH(2);
@@ -1391,8 +1392,8 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
         u4 &tmp = decoded.tmp32;
 
         vdst = INST_AA(inst);
-        tmp = FETCH(1);
-        tmp |= (u4) FETCH(2) << 16;
+        tmp = FETCH_WIDE(1);
+        tmp |= (u4) FETCH_WIDE(2) << 16;
         ILOGV("|const-wide/32 v%d,#0x%08x", vdst, tmp);
         SET_REGISTER_WIDE(vdst, (s4) tmp);
     }
@@ -1405,10 +1406,10 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
         u8 &tmp = decoded.tmp64;
 
         vdst = INST_AA(inst);
-        tmp = FETCH(1);
-        tmp |= (u8) FETCH(2) << 16;
-        tmp |= (u8) FETCH(3) << 32;
-        tmp |= (u8) FETCH(4) << 48;
+        tmp = FETCH_WIDE(1);
+        tmp |= (u8) FETCH_WIDE(2) << 16;
+        tmp |= (u8) FETCH_WIDE(3) << 32;
+        tmp |= (u8) FETCH_WIDE(4) << 48;
         ILOGV("|const-wide v%d,#0x%08llx", vdst, tmp);
         SET_REGISTER_WIDE(vdst, tmp);
     }
@@ -1418,7 +1419,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
 /* File: c/OP_CONST_WIDE_HIGH16.cpp */
     HANDLE_OPCODE(OP_CONST_WIDE_HIGH16 /*vAA, #+BBBB000000000000*/)
     vdst = INST_AA(inst);
-    vsrc1 = FETCH(1);
+    vsrc1 = FETCH_WIDE(1);
     ILOGV("|const-wide/high16 v%d,#0x%04x000000000000", vdst, vsrc1);
     SET_REGISTER_WIDE(vdst, ((u8) vsrc1) << 48);
     FINISH(2);

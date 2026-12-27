@@ -38,13 +38,26 @@ static int testClock(clockid_t, struct timespec *value) {
 static std::string contents = "1000-2000 r-xp 00000000 00:00 0 /system/lib64/libc.so\n";
 static size_t position;
 static unsigned opens;
+static bool getpidEnabled = false;
+static unsigned getpidCalls = 0;
+static uint64_t statusOpenStepNanos = 0;
+static uint64_t getpidStepNanos = 0;
 static bool pauseRead, reading, resumeRead;
 static std::mutex mutex;
 static std::condition_variable changed;
 long nmmpRawOpenAt(int, const char *path, int, unsigned int) {
     position = 0;
     ++opens;
+    if (statusOpenStepNanos && !std::strcmp(path, "/proc/self/status")) {
+        testNow += statusOpenStepNanos;
+    }
     return !std::strcmp(path, "/proc/self/status") ? 43 : 42;
+}
+long nmmpRawGetpid(void) {
+    if (!getpidEnabled) return -ENOSYS;
+    ++getpidCalls;
+    testNow += getpidStepNanos;
+    return 1234;
 }
 static std::string statusText = "TracerPid: 0\n";
 long nmmpRawRead(int fd, void *buffer, size_t size) {
@@ -619,12 +632,22 @@ int main(int argc, char **argv) {
         check(nmmpProtectionPoisonMask() == 0);
         __atomic_store_n(capturedAuxvFlag, 1u, __ATOMIC_RELEASE);
         testNow += UINT64_C(5000000000);
-        check(!allowCallWait(nullptr));
-        check(nmmpProtectionLastReasons() & NMMP_REASON_ENVIRONMENT);
-        // auxv access must escalate to full native check without permanent blacklisting.
+        // Standalone auxv access must escalate to immediate full native check without
+        // false-positive blocking, poisoning, or blacklisting (legacy SDK compatibility).
+        check(allowCallWait(nullptr));
+        check(nmmpProtectionLastState() != NMMP_PROTECTION_SUSPICIOUS);
         check(nativeShardChecks == 0 && nativeChecks == 2);
         check(!markerPresent);
-        check(nmmpProtectionPoisonMask() != 0);
+        check(nmmpProtectionPoisonMask() == 0);
+        // Subsequent 3 rounds return to sharded checks, then 4th runs full native again.
+        for (unsigned r = 0; r < 3u; ++r) {
+            testNow += UINT64_C(5000000000);
+            check(allowCallWait(nullptr));
+        }
+        check(nativeShardChecks == 3 && nativeChecks == 5);
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(nullptr));
+        check(nativeShardChecks == 3 && nativeChecks == 6);
     } else if (!std::strcmp(argv[1], "nonewprivs-escalates-full-native")) {
         statusText = "TracerPid:\t0\nNoNewPrivs:\t1\n";
         policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
@@ -634,10 +657,77 @@ int main(int argc, char **argv) {
         check((nmmpProtectionLastReasons() & NMMP_REASON_DEBUG) == 0);
         check(!markerPresent);
         check(nmmpProtectionPoisonMask() == 0);
-        // Periodic round must escalate to full native check instead of sharded check.
+        // First periodic round escalates immediately to full native check; next 3 are sharded.
         testNow += UINT64_C(5000000000);
         check(allowCallWait(&environment));
         check(nativeShardChecks == 0 && nativeChecks == 2);
+        for (unsigned r = 0; r < 3u; ++r) {
+            testNow += UINT64_C(5000000000);
+            check(allowCallWait(&environment));
+        }
+        check(nativeShardChecks == 3 && nativeChecks == 5);
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        check(nativeShardChecks == 3 && nativeChecks == 6);
+        check(!markerPresent);
+    } else if (!std::strcmp(argv[1], "timing-ratio-debounce")) {
+        policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
+        getpidEnabled = true;
+        statusOpenStepNanos = 50000; /* 50us/open vs 0.5us/getpid -> 100x */
+        getpidStepNanos = 500;
+        check(nmmpProtectionPolicyInitialize(&environment, nullptr));
+        check(getpidCalls == 0);
+        // First spike must be debounced (no false-positive block or blacklist).
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        check(getpidCalls > 0);
+        check((nmmpProtectionLastReasons() & NMMP_REASON_DEBUG) == 0);
+        check(!markerPresent);
+        check(nmmpProtectionPoisonMask() == 0);
+        // Next round recovers to clean timing -> clears consecutive hit counter.
+        statusOpenStepNanos = 5000; /* 10x clean */
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        check((nmmpProtectionLastReasons() & NMMP_REASON_DEBUG) == 0);
+        check(!markerPresent);
+        // Heavy 50ms/open interception triggers early batch cap (done=1) without escaping:
+        // round 1 after 60s cooldown records hit 1, round 2 (5s later) confirms SIGNAL + blacklist.
+        statusOpenStepNanos = UINT64_C(50000000);
+        const unsigned opensBeforeHeavy = opens;
+        testNow += UINT64_C(65000000000);
+        check(allowCallWait(&environment));
+        check(!markerPresent);
+        // Early cap ensures only 1 status open per batch (+ 1 tracerPid read = 4 total).
+        check(opens - opensBeforeHeavy <= 6u);
+        testNow += UINT64_C(5000000000);
+        check(!allowCallWait(&environment));
+        check(nmmpProtectionLastReasons() & NMMP_REASON_DEBUG);
+        check(markerPresent);
+        check(nmmpProtectionPoisonMask() != 0);
+    } else if (!std::strcmp(argv[1], "timing-ratio-cooldown")) {
+        statusText = "TracerPid:\t0\nNoNewPrivs:\t1\n";
+        policyFlags = NMMP_POLICY_CHECK_DEBUG | NMMP_POLICY_ENFORCE;
+        getpidEnabled = true;
+        statusOpenStepNanos = 5000;
+        getpidStepNanos = 500;
+        check(nmmpProtectionPolicyInitialize(&environment, nullptr));
+        check(getpidCalls == 0);
+        // First background round runs tightened probe once.
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        const unsigned afterFirst = getpidCalls;
+        check(afterFirst == 1u + 3u * NMMP_TIMING_BATCH_ITERS);
+        // Subsequent 5s rounds within 30s cooldown must NOT re-run timing probe.
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        check(getpidCalls == afterFirst);
+        testNow += UINT64_C(5000000000);
+        check(allowCallWait(&environment));
+        check(getpidCalls == afterFirst);
+        // Once >= 30s elapsed, tightened probe runs again.
+        testNow += UINT64_C(25000000000);
+        check(allowCallWait(&environment));
+        check(getpidCalls == afterFirst * 2u);
         check(!markerPresent);
     } else {
         return 2;

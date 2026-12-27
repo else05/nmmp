@@ -316,6 +316,16 @@ long nmmpRawInotifyAddWatch(int fd, const char *path, uint32_t mask) {
 #endif
 }
 
+long nmmpRawInotifyRmWatch(int fd, int wd) {
+#if defined(__aarch64__)
+    return rawSyscall2(__NR_inotify_rm_watch, fd, wd);
+#else
+    (void) fd;
+    (void) wd;
+    return -ENOSYS;
+#endif
+}
+
 long nmmpRawPipe2(int fds[2], int flags) {
 #if defined(__aarch64__)
     return rawSyscall2(__NR_pipe2, reinterpret_cast<long>(fds), flags);

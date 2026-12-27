@@ -67,7 +67,8 @@ if (NMMP_POLICY_RUNTIME_TESTS)
             clock-startup clock-periodic clock-acquired clock-completion art-diagnostic caller-stack stack-not-starved observe-marker-allowed art-debug-preserved
             blacklist-injection blacklist-integrity blacklist-jni-table
             status-mmap-spoof ida-port-blacklist art-debugger-blacklist app-env-no-brick
-            poison-zero-tamper auxv-watch-signal nonewprivs-escalates-full-native)
+            poison-zero-tamper auxv-watch-signal nonewprivs-escalates-full-native
+            timing-ratio-debounce timing-ratio-cooldown)
         add_test(NAME protection_policy_runtime_${CASE} COMMAND policy_runtime_test ${CASE})
         set_tests_properties(protection_policy_runtime_${CASE} PROPERTIES TIMEOUT 10)
     endforeach ()

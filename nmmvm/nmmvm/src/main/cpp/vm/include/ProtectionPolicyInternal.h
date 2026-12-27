@@ -18,9 +18,8 @@
 #define NMMP_CHECK_ART_DEBUGGER UINT32_C(2048)
 #define NMMP_CHECK_APP_ENV UINT32_C(4096)
 #define NMMP_CHECK_TIMING_RATIO UINT32_C(8192)
-#define NMMP_CHECK_AUXV_WATCH UINT32_C(16384)
 #define NMMP_CHECK_INJECTION_ENV (NMMP_CHECK_THREADS | NMMP_CHECK_PORT_PRIMARY | NMMP_CHECK_PORT_SECONDARY | NMMP_CHECK_FRAMEWORK_CLASSES)
-#define NMMP_CHECK_GENERAL_ENV (NMMP_CHECK_PACKAGE_CREATOR | NMMP_CHECK_APP_ENV | NMMP_CHECK_AUXV_WATCH)
+#define NMMP_CHECK_GENERAL_ENV (NMMP_CHECK_PACKAGE_CREATOR | NMMP_CHECK_APP_ENV)
 #define NMMP_CHECK_ENVIRONMENT_ALL (NMMP_CHECK_INJECTION_ENV | NMMP_CHECK_GENERAL_ENV)
 #define NMMP_CHECK_DEBUG_ALL (NMMP_CHECK_TRACER | NMMP_CHECK_JAVA_DEBUG | NMMP_CHECK_APP_DEBUG | NMMP_CHECK_IDA_PORT | NMMP_CHECK_ART_DEBUGGER | NMMP_CHECK_TIMING_RATIO)
 
@@ -96,26 +95,33 @@ static inline bool nmmpProtectionAllowState(uint32_t policyFlags,
            || state != NMMP_PROTECTION_SUSPICIOUS;
 }
 
-// Evaluates 3 interleaved open/close timing batches (/proc/self/status vs /proc/cpuinfo).
-// Taking the minimum ratio across all 3 batches prevents single-batch scheduler spikes from
-// causing false positives, while consistently catching kernel/seccomp status interception.
+// Evaluates 3 interleaved timing batches comparing openat("/proc/self/status")+close
+// against raw getpid() (non-openat syscall baseline that seccomp-BPF openat filters do not trap).
+// statusIters[i] is the completed status open/close count (1..NMMP_TIMING_BATCH_ITERS);
+// baseNanos[i] measures NMMP_TIMING_BATCH_ITERS raw getpid() calls.
 // Returns 0=PASS, 1=SIGNAL, 3=NOT_APPLICABLE (matching NmmpCheckStatus).
+#define NMMP_TIMING_BATCH_ITERS 64u
 static inline unsigned nmmpEvaluateSyscallTimingRatio(
         const uint64_t statusNanos[3],
-        const uint64_t cpuinfoNanos[3],
+        const uint64_t baseNanos[3],
+        const uint32_t statusIters[3],
         bool tightened) {
-    if (!statusNanos || !cpuinfoNanos) return 3u;
-    const uint64_t minStatusFloor = tightened ? UINT64_C(1500000) : UINT64_C(2000000);
-    const uint64_t ratioThreshold = tightened ? UINT64_C(8) : UINT64_C(16);
+    if (!statusNanos || !baseNanos || !statusIters) return 3u;
+    const uint64_t perIterFloor = tightened ? UINT64_C(24000) : UINT64_C(32000);
+    const uint64_t ratioThreshold = tightened ? UINT64_C(40) : UINT64_C(64);
     uint64_t minRatio = UINT64_MAX;
-    uint64_t minStatus = UINT64_MAX;
+    uint64_t minPerIter = UINT64_MAX;
     for (unsigned i = 0; i < 3u; ++i) {
-        if (statusNanos[i] == 0 || cpuinfoNanos[i] == 0) return 3u;
-        const uint64_t ratio = statusNanos[i] / cpuinfoNanos[i];
+        if (statusNanos[i] == 0 || baseNanos[i] == 0 || statusIters[i] == 0) return 3u;
+        if (baseNanos[i] > UINT64_MAX / statusIters[i]
+                || statusNanos[i] > UINT64_MAX / NMMP_TIMING_BATCH_ITERS) return 3u;
+        const uint64_t ratio = (statusNanos[i] * NMMP_TIMING_BATCH_ITERS)
+                / (baseNanos[i] * (uint64_t)statusIters[i]);
+        const uint64_t perIter = statusNanos[i] / statusIters[i];
         if (ratio < minRatio) minRatio = ratio;
-        if (statusNanos[i] < minStatus) minStatus = statusNanos[i];
+        if (perIter < minPerIter) minPerIter = perIter;
     }
-    return (minRatio >= ratioThreshold && minStatus >= minStatusFloor) ? 1u : 0u;
+    return (minRatio >= ratioThreshold && minPerIter >= perIterFloor) ? 1u : 0u;
 }
 
 #endif

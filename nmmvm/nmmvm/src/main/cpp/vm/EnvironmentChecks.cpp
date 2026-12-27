@@ -378,6 +378,11 @@ static void *procMemWatchLoop(void *) {
                             if (!auxvSeen) {
                                 auxvSeen = true;
                                 if (auxvFlag) __atomic_store_n(auxvFlag, 1u, __ATOMIC_RELEASE);
+#if defined(__aarch64__)
+                                (void)nmmpRawInotifyRmWatch(inotifyFd, auxvWd);
+#else
+                                (void)inotify_rm_watch(inotifyFd, auxvWd);
+#endif
                             }
                         } else {
                             triggered = true;

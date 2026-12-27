@@ -68,9 +68,16 @@ static NmmpProtectionEvidence gStartupEnvironment = {};
 static uint64_t gPoisonPad;
 static uint64_t gEncodedPoison;
 static uint64_t gPoisonNonce;
+static uint32_t gPoisonEpoch;
+static uint32_t gPoisonBusy;
 static volatile uint32_t gAuxvAccessDetected;
+static uint32_t gAuxvEscalated;
 static uint32_t gNoNewPrivsActive;
+static uint32_t gNoNewPrivsEscalated;
+static uint32_t gEscalatedNativeTick;
 static uint64_t gLastTimingCheckNanos;
+static uint32_t gTimingEscalated;
+static uint32_t gTimingConsecutiveHits;
 static int gTimingRatioStatus = NMMP_CHECK_NOT_APPLICABLE;
 
 // Cached android/os/Debug GlobalRef & jmethodIDs to avoid per-round JNI lookup.
@@ -108,8 +115,7 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
         {NMMP_CHECK_PORT_SECONDARY, NMMP_POLICY_CHECK_ENVIRONMENT, "Loopback27043", false},
         {NMMP_CHECK_FRAMEWORK_CLASSES, NMMP_POLICY_CHECK_ENVIRONMENT, "FrameworkClasses", true},
         {NMMP_CHECK_PACKAGE_CREATOR, NMMP_POLICY_CHECK_ENVIRONMENT, "PackageCreator", true},
-        {NMMP_CHECK_APP_ENV, NMMP_POLICY_CHECK_ENVIRONMENT, "AppEnvironment", true},
-        {NMMP_CHECK_AUXV_WATCH, NMMP_POLICY_CHECK_ENVIRONMENT, "AuxvWatch", false}
+        {NMMP_CHECK_APP_ENV, NMMP_POLICY_CHECK_ENVIRONMENT, "AppEnvironment", true}
     };
     unsigned executed = 0, cached = 0, disabled = 0, pass = 0, signal = 0, unknown = 0, na = 0;
     for (const auto &point : points) {
@@ -126,8 +132,10 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
         }
         NMMP_CHECK_LOG("round=%llu point=%s mode=%s status=%s", (unsigned long long)gDiagnosticRound, point.name, mode, status);
     }
-    NMMP_CHECK_LOG("round=%llu environment_points=13 executed=%u cached=%u disabled=%u pass=%u signal=%u unknown=%u not_applicable=%u",
-                   (unsigned long long)gDiagnosticRound, executed, cached, disabled, pass, signal, unknown, na);
+    NMMP_CHECK_LOG("round=%llu environment_points=%u executed=%u cached=%u disabled=%u pass=%u signal=%u unknown=%u not_applicable=%u",
+                   (unsigned long long)gDiagnosticRound,
+                   static_cast<unsigned>(sizeof(points) / sizeof(points[0])),
+                   executed, cached, disabled, pass, signal, unknown, na);
 }
 #endif
 
@@ -181,7 +189,6 @@ static void recordCheck(NmmpProtectionEvidence *evidence, uint32_t bit, NmmpChec
             : bit == NMMP_CHECK_IDA_PORT ? "idaPort23946"
             : bit == NMMP_CHECK_ART_DEBUGGER ? "artDebuggerActive"
             : bit == NMMP_CHECK_TIMING_RATIO ? "syscallTimingRatio"
-            : bit == NMMP_CHECK_AUXV_WATCH ? "auxvWatch"
             : bit == NMMP_CHECK_APP_ENV ? "appEnvironment" : "moduleOrigins";
     const char *result = status == NMMP_CHECK_PASS ? "PASS"
             : status == NMMP_CHECK_SIGNAL ? "SIGNAL"
@@ -251,14 +258,13 @@ static uint64_t policyHostDecision(void *raw, uint64_t salt, uint64_t mixVal) {
 
 static void refreshEncodedPoison(uint64_t padHint = 0) {
     const uint64_t pad = ensurePoisonPad(padHint);
-    uint32_t flags = nmmpProtectionPolicyFlags();
-    const uint64_t nonce = __atomic_add_fetch(&gPoisonNonce, UINT64_C(0x9e3779b97f4a7c15), __ATOMIC_RELAXED)
-            ^ __atomic_load_n(&gLastCheckNanos, __ATOMIC_RELAXED);
-    const uint64_t hostMask = pad ^ nonce ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&flags));
-    uintptr_t entries[2] = {
-        nmmpNativeMaskHostFn(policyHostGuard, hostMask, 0u),
-        nmmpNativeMaskHostFn(policyHostDecision, hostMask, 1u),
-    };
+    __atomic_add_fetch(&gPoisonEpoch, 1u, __ATOMIC_ACQ_REL);
+    uint32_t idle = 0;
+    if (!__atomic_compare_exchange_n(&gPoisonBusy, &idle, 1u, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        // Active writer will observe the bumped epoch and re-evaluate with latest state.
+        return;
+    }
     uintptr_t codeStart = 0;
     uintptr_t codeEnd = 0;
 #if defined(NMMP_PRIVATE_LINKER)
@@ -267,16 +273,36 @@ static void refreshEncodedPoison(uint64_t padHint = 0) {
         codeEnd = codeStart + nmmp_private_image_size;
     }
 #endif
-    const NmmpNativeHostTable hosts = {entries, 2u, hostMask, &flags, codeStart, codeEnd};
-    const uint64_t inputs[3] = {NMMP_VM_BUILD_ID, pad, nonce};
-    uint64_t encoded = 0;
-    const bool ok = nmmpNativeRunWithHosts(&NMMP_POLICY_PROGRAM, inputs, 3u, &hosts, &encoded);
-    volatile uint8_t *wipeEntries = reinterpret_cast<volatile uint8_t *>(entries);
-    for (size_t i = 0; i < sizeof(entries); ++i) wipeEntries[i] = 0;
-    if (!ok) {
-        encoded = pad ^ UINT64_C(0x9e3779b97f4a7c15);
+    for (;;) {
+        const uint32_t epoch = __atomic_load_n(&gPoisonEpoch, __ATOMIC_ACQUIRE);
+        uint32_t flags = nmmpProtectionPolicyFlags();
+        const uint64_t nonce = __atomic_add_fetch(&gPoisonNonce, UINT64_C(0x9e3779b97f4a7c15), __ATOMIC_RELAXED)
+                ^ __atomic_load_n(&gLastCheckNanos, __ATOMIC_RELAXED);
+        const uint64_t hostMask = pad ^ nonce ^ static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&flags));
+        uintptr_t entries[2] = {
+            nmmpNativeMaskHostFn(policyHostGuard, hostMask, 0u),
+            nmmpNativeMaskHostFn(policyHostDecision, hostMask, 1u),
+        };
+        const NmmpNativeHostTable hosts = {entries, 2u, hostMask, &flags, codeStart, codeEnd};
+        const uint64_t inputs[3] = {NMMP_VM_BUILD_ID, pad, nonce};
+        uint64_t encoded = 0;
+        const bool ok = nmmpNativeRunWithHosts(&NMMP_POLICY_PROGRAM, inputs, 3u, &hosts, &encoded);
+        volatile uint8_t *wipeEntries = reinterpret_cast<volatile uint8_t *>(entries);
+        for (size_t i = 0; i < sizeof(entries); ++i) wipeEntries[i] = 0;
+        if (!ok) {
+            encoded = pad ^ UINT64_C(0x9e3779b97f4a7c15);
+        }
+        __atomic_store_n(&gEncodedPoison, encoded, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&gPoisonEpoch, __ATOMIC_ACQUIRE) == epoch) {
+            __atomic_store_n(&gPoisonBusy, 0u, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&gPoisonEpoch, __ATOMIC_ACQUIRE) == epoch) return;
+            idle = 0;
+            if (!__atomic_compare_exchange_n(&gPoisonBusy, &idle, 1u, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        }
     }
-    __atomic_store_n(&gEncodedPoison, encoded, __ATOMIC_RELEASE);
 }
 
 static void markIntegrityFailureState() {
@@ -470,58 +496,58 @@ static bool tracerPid(bool *traced, bool *noNewPrivs) {
 }
 
 static NmmpCheckStatus probeSyscallTimingRatio(bool tightened) {
-    // XOR 0x5a: "/proc/self/status", "/proc/cpuinfo"
+    // Require raw getpid() baseline (non-openat syscall unaffected by seccomp-BPF openat traps).
+    if (nmmpRawGetpid() < 0) return NMMP_CHECK_NOT_APPLICABLE;
+    // XOR 0x5a: "/proc/self/status"
     static const volatile uint8_t kStatusPath[] = {
             0x75,0x2a,0x28,0x35,0x39,0x75,0x29,0x3f,0x36,0x3c,0x75,0x29,0x2e,0x3b,0x2e,0x2f,0x29
     };
-    static const volatile uint8_t kCpuinfoPath[] = {
-            0x75,0x2a,0x28,0x35,0x39,0x75,0x39,0x2a,0x2f,0x33,0x34,0x3c,0x35
-    };
     char statusPath[sizeof(kStatusPath) + 1];
-    char cpuinfoPath[sizeof(kCpuinfoPath) + 1];
     decodePolicyXor(kStatusPath, sizeof(kStatusPath), statusPath);
-    decodePolicyXor(kCpuinfoPath, sizeof(kCpuinfoPath), cpuinfoPath);
 
-    const uint64_t deadlineStart = monotonicNanos();
-    if (!deadlineStart) {
-        std::memset(statusPath, 0, sizeof(statusPath));
-        std::memset(cpuinfoPath, 0, sizeof(cpuinfoPath));
-        return NMMP_CHECK_NOT_APPLICABLE;
-    }
     uint64_t statusNs[3] = {0, 0, 0};
-    uint64_t cpuinfoNs[3] = {0, 0, 0};
+    uint64_t baseNs[3] = {0, 0, 0};
+    uint32_t statusIters[3] = {0, 0, 0};
     bool applicable = true;
-    static const unsigned kBatchIterations = 256u;
+    // Per-batch cap (~40ms) bounds background latency while still evaluating the completed count,
+    // so heavy ptrace/Stalker/seccomp interception cannot escape via timeout.
+    static const uint64_t kBatchBudgetNs = UINT64_C(40000000);
     for (unsigned batch = 0; batch < 3u && applicable; ++batch) {
         const uint64_t s0 = monotonicNanos();
-        for (unsigned i = 0; i < kBatchIterations; ++i) {
+        if (!s0) { applicable = false; break; }
+        uint32_t done = 0;
+        uint64_t s1 = 0;
+        for (uint32_t i = 0; i < NMMP_TIMING_BATCH_ITERS; ++i) {
             const long fd = nmmpRawOpenAt(AT_FDCWD, statusPath, O_RDONLY | O_CLOEXEC, 0);
             if (fd < 0) { applicable = false; break; }
             nmmpRawClose(static_cast<int>(fd));
+            done = i + 1u;
+            if (i == 0u || (done & 7u) == 0u) {
+                const uint64_t now = monotonicNanos();
+                if (!now || now < s0) { applicable = false; break; }
+                if (done == NMMP_TIMING_BATCH_ITERS || now - s0 >= kBatchBudgetNs) {
+                    s1 = now;
+                    break;
+                }
+            }
         }
-        const uint64_t s1 = monotonicNanos();
-        if (!applicable || !s0 || !s1 || s1 <= s0) { applicable = false; break; }
+        if (!applicable || !done) { applicable = false; break; }
+        if (!s1) s1 = monotonicNanos();
+        if (!s1 || s1 <= s0) { applicable = false; break; }
         statusNs[batch] = s1 - s0;
+        statusIters[batch] = done;
 
-        const uint64_t c0 = monotonicNanos();
-        for (unsigned i = 0; i < kBatchIterations; ++i) {
-            const long fd = nmmpRawOpenAt(AT_FDCWD, cpuinfoPath, O_RDONLY | O_CLOEXEC, 0);
-            if (fd < 0) { applicable = false; break; }
-            nmmpRawClose(static_cast<int>(fd));
+        const uint64_t b0 = monotonicNanos();
+        for (uint32_t i = 0; i < NMMP_TIMING_BATCH_ITERS; ++i) {
+            if (nmmpRawGetpid() < 0) { applicable = false; break; }
         }
-        const uint64_t c1 = monotonicNanos();
-        if (!applicable || !c0 || !c1 || c1 <= c0) { applicable = false; break; }
-        cpuinfoNs[batch] = c1 - c0;
-
-        if (c1 - deadlineStart > UINT64_C(150000000)) {
-            applicable = false;
-            break;
-        }
+        const uint64_t b1 = monotonicNanos();
+        if (!applicable || !b0 || !b1 || b1 <= b0) { applicable = false; break; }
+        baseNs[batch] = b1 - b0;
     }
     std::memset(statusPath, 0, sizeof(statusPath));
-    std::memset(cpuinfoPath, 0, sizeof(cpuinfoPath));
     if (!applicable) return NMMP_CHECK_NOT_APPLICABLE;
-    const unsigned verdict = nmmpEvaluateSyscallTimingRatio(statusNs, cpuinfoNs, tightened);
+    const unsigned verdict = nmmpEvaluateSyscallTimingRatio(statusNs, baseNs, statusIters, tightened);
     return verdict == 1u ? NMMP_CHECK_SIGNAL
             : verdict == 0u ? NMMP_CHECK_PASS : NMMP_CHECK_NOT_APPLICABLE;
 }
@@ -734,9 +760,10 @@ static NmmpNativeIntegrityResult verifyImages(bool full, bool skipPrivate, bool 
 static void sample(JNIEnv *env, jobject context,
                    bool skipStartupPrivate = false,
                    bool skipStartupOuter = false,
-                   bool isBackgroundWorker = false) {
+                   bool isBackgroundWorker = false,
+                   uint64_t nowNanos = 0) {
     const uint32_t flags = nmmpProtectionPolicyFlags();
-    NMMP_CHECK_LOG("round=%llu BEGIN groups=20 (environment=12 ART_entries=3 ArtMethod=1 entryOwners=1 callerStack=1 images=2) flags=0x%x native_codes=0:MATCH,1:MISMATCH,-1:UNAVAILABLE,2:NOT_APPLICABLE",
+    NMMP_CHECK_LOG("round=%llu BEGIN groups=19 (environment=11 ART_entries=3 ArtMethod=1 entryOwners=1 callerStack=1 images=2) flags=0x%x native_codes=0:MATCH,1:MISMATCH,-1:UNAVAILABLE,2:NOT_APPLICABLE",
                    (unsigned long long)++gDiagnosticRound, flags);
     NMMP_CHECK_TIMER("RoundTotal");
     NmmpProtectionEvidence evidence = {};
@@ -782,8 +809,6 @@ static void sample(JNIEnv *env, jobject context,
             secondaryPort = nmmpProbeLoopbackPort(27043);
         }
         recordCheck(&evidence, NMMP_CHECK_PORT_SECONDARY, secondaryPort);
-        recordCheck(&evidence, NMMP_CHECK_AUXV_WATCH,
-                    auxvTriggered ? NMMP_CHECK_SIGNAL : NMMP_CHECK_NOT_APPLICABLE);
     }
     if (flags & NMMP_POLICY_CHECK_DEBUG) {
         bool traced = false, javaDebugged = false;
@@ -817,21 +842,39 @@ static void sample(JNIEnv *env, jobject context,
         NmmpCheckStatus timingStatus = static_cast<NmmpCheckStatus>(
                 __atomic_load_n(&gTimingRatioStatus, __ATOMIC_ACQUIRE));
         if (isBackgroundWorker) {
-            const uint64_t nowTiming = __atomic_load_n(&gLastCheckNanos, __ATOMIC_ACQUIRE);
+            const bool tightened = noNewPrivs
+                    || __atomic_load_n(&gNoNewPrivsActive, __ATOMIC_ACQUIRE) != 0
+                    || auxvTriggered;
+            const bool newlyTightened = tightened
+                    && __atomic_exchange_n(&gTimingEscalated, 1u, __ATOMIC_ACQ_REL) == 0u;
+            const uint64_t cooldown = tightened ? UINT64_C(30000000000) : UINT64_C(60000000000);
             const uint64_t lastTiming = __atomic_load_n(&gLastTimingCheckNanos, __ATOMIC_ACQUIRE);
-            const bool tightened = noNewPrivs || __atomic_load_n(&gNoNewPrivsActive, __ATOMIC_ACQUIRE) != 0;
-            const bool due = lastTiming == 0 || tightened
-                    || (nowTiming >= lastTiming && nowTiming - lastTiming >= UINT64_C(60000000000));
+            const uint32_t hits = __atomic_load_n(&gTimingConsecutiveHits, __ATOMIC_ACQUIRE);
+            const bool due = lastTiming == 0
+                    || newlyTightened
+                    || hits == 1u
+                    || (nowNanos >= lastTiming && nowNanos - lastTiming >= cooldown);
             if (due) {
                 NMMP_CHECK_TIMER("SyscallTimingRatio");
-                timingStatus = probeSyscallTimingRatio(tightened);
+                const NmmpCheckStatus rawTiming = probeSyscallTimingRatio(tightened);
+                if (rawTiming == NMMP_CHECK_SIGNAL) {
+                    const uint32_t nextHits = hits + 1u;
+                    __atomic_store_n(&gTimingConsecutiveHits, nextHits, __ATOMIC_RELEASE);
+                    timingStatus = nextHits >= 2u ? NMMP_CHECK_SIGNAL : NMMP_CHECK_PASS;
+                } else if (rawTiming == NMMP_CHECK_PASS) {
+                    __atomic_store_n(&gTimingConsecutiveHits, 0u, __ATOMIC_RELEASE);
+                    timingStatus = NMMP_CHECK_PASS;
+                } else {
+                    __atomic_store_n(&gTimingConsecutiveHits, 0u, __ATOMIC_RELEASE);
+                    timingStatus = NMMP_CHECK_NOT_APPLICABLE;
+                }
                 __atomic_store_n(&gTimingRatioStatus, timingStatus, __ATOMIC_RELEASE);
-                __atomic_store_n(&gLastTimingCheckNanos, nowTiming ? nowTiming : UINT64_C(1), __ATOMIC_RELEASE);
+                __atomic_store_n(&gLastTimingCheckNanos, nowNanos ? nowNanos : UINT64_C(1), __ATOMIC_RELEASE);
             }
         }
         recordCheck(&evidence, NMMP_CHECK_TIMING_RATIO, timingStatus);
-        NMMP_CHECK_LOG("debug tracer_valid=%d tracer=%d nonewprivs=%d java_valid=%d java=%d app_valid=%d app=%d ida=%d timing=%d",
-                       processValid, traced, noNewPrivs, javaValid, javaDebugged, gAppDebugValid, gAppDebuggable, (int)idaPort, (int)timingStatus);
+        NMMP_CHECK_LOG("debug tracer_valid=%d tracer=%d nonewprivs=%d auxv=%d java_valid=%d java=%d app_valid=%d app=%d ida=%d timing=%d",
+                       processValid, traced, noNewPrivs, auxvTriggered, javaValid, javaDebugged, gAppDebugValid, gAppDebuggable, (int)idaPort, (int)timingStatus);
     }
 
     // Share one /proc/self/maps and one dl_iterate_phdr snapshot across the entire round.
@@ -937,9 +980,23 @@ static void sample(JNIEnv *env, jobject context,
         nmmpProtectionMarkerPersist();
     }
     const bool initialized = __atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE) != 0;
+    const bool escalated = noNewPrivs
+            || __atomic_load_n(&gNoNewPrivsActive, __ATOMIC_ACQUIRE) != 0
+            || auxvTriggered;
+    bool periodicFull = false;
+    if (initialized && escalated) {
+        const bool newlyNoNewPrivs = (noNewPrivs || __atomic_load_n(&gNoNewPrivsActive, __ATOMIC_ACQUIRE) != 0)
+                && __atomic_exchange_n(&gNoNewPrivsEscalated, 1u, __ATOMIC_ACQ_REL) == 0u;
+        const bool newlyAuxv = auxvTriggered
+                && __atomic_exchange_n(&gAuxvEscalated, 1u, __ATOMIC_ACQ_REL) == 0u;
+        if (newlyNoNewPrivs || newlyAuxv) {
+            periodicFull = true;
+        } else {
+            periodicFull = (__atomic_add_fetch(&gEscalatedNativeTick, 1u, __ATOMIC_RELAXED) % 4u) == 0u;
+        }
+    }
     const bool fullNative = !initialized
-            || noNewPrivs
-            || auxvTriggered
+            || periodicFull
             || (result.reasons & (NMMP_REASON_ART_ENTRY | NMMP_REASON_ART_RUNTIME_MODIFIED)) != 0;
     NmmpNativeIntegrityResult native;
     {
@@ -998,7 +1055,7 @@ static void runCheckOnce(JNIEnv *env) {
                        __atomic_load_n(&gCallerStackStatus, __ATOMIC_ACQUIRE));
         // Native integrity is checked in every background round. The caller
         // never waits for scans, JNI checks or diagnostic file writes.
-        sample(env, nullptr, false, false, true);
+        sample(env, nullptr, false, false, true, current);
         const uint64_t finished = monotonicNanos();
         if (finished) __atomic_store_n(&gLastCheckNanos, finished, __ATOMIC_RELEASE);
         const uint32_t prevClockUnavail = __atomic_exchange_n(&gClockUnavailable, finished == 0, __ATOMIC_ACQ_REL);

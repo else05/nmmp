@@ -21,6 +21,7 @@ long nmmpRawGettid(void);
 long nmmpRawGetuid(void);
 long nmmpRawInotifyInit1(int flags);
 long nmmpRawInotifyAddWatch(int fd, const char *path, uint32_t mask);
+long nmmpRawInotifyRmWatch(int fd, int wd);
 long nmmpRawPipe2(int fds[2], int flags);
 long nmmpRawPpoll(struct pollfd *fds, unsigned long nfds,
                   const struct timespec *timeout, const void *sigmask, size_t sigsetsize);

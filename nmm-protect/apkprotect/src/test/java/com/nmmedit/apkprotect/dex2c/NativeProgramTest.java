@@ -303,7 +303,7 @@ public class NativeProgramTest {
         Files.write(directory.resolve("native-program-vectors.json"),
                 (new GsonBuilder().setPrettyPrinting().create().toJson(manifest) + "\n").getBytes(StandardCharsets.UTF_8));
         try (java.io.Writer writer = Files.newBufferedWriter(directory.resolve("NativeProgramConfig.h"), StandardCharsets.UTF_8)) {
-            NativeProgram.root(77, new Random(19)).writeHeader(writer);
+            NativeProgram.writeConfigHeader(writer, 77);
         }
         System.out.println("Exported " + cases.size() + " native VM vectors to " + directory.toAbsolutePath());
     }

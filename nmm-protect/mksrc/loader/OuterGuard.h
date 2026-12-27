@@ -5,8 +5,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define NMMP_OUTER_GUARD_PASS_TOKEN UINT64_C(0x7c9e3a51d4b8260f)
-
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include <asm/unistd.h>
 #include <errno.h>
@@ -275,30 +273,10 @@ static inline int nmmp_outer_check_ida_port(void) {
     return detected;
 }
 
-static inline uint64_t nmmp_outer_pre_unpack_guard(void) {
-#if defined(NMMP_PROTECTION_POLICY_FLAGS) && ((NMMP_PROTECTION_POLICY_FLAGS) & 1u)
-    const uint64_t kSeed  = UINT64_C(0x13579bdf2468ace0);
-    const uint64_t kStep1 = UINT64_C(0x2a4c6e80193b5d71);
-    const uint64_t kStep2 = UINT64_C(0x417395b7c2d4e6f8);
-    const uint64_t kStep3 = kSeed ^ kStep1 ^ kStep2 ^ NMMP_OUTER_GUARD_PASS_TOKEN;
-    uint64_t acc = kSeed;
-    if (nmmp_outer_check_tracer() != 0) return acc ^ UINT64_C(0x1111222233334444);
-    acc ^= kStep1;
-    if (nmmp_outer_check_maps() != 0) return acc ^ UINT64_C(0x5555666677778888);
-    acc ^= kStep2;
-    if (nmmp_outer_check_ida_port() != 0) return acc ^ UINT64_C(0x9999aaaabbbbcccc);
-    acc ^= kStep3;
-    return acc;
-#else
-    return NMMP_OUTER_GUARD_PASS_TOKEN;
-#endif
-}
-
 #else
 static inline int nmmp_outer_check_tracer(void) { return 0; }
 static inline int nmmp_outer_check_maps(void) { return 0; }
 static inline int nmmp_outer_check_ida_port(void) { return 0; }
-static inline uint64_t nmmp_outer_pre_unpack_guard(void) { return NMMP_OUTER_GUARD_PASS_TOKEN; }
 #endif
 
 #endif

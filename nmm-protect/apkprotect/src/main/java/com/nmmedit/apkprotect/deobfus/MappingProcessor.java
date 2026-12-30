@@ -59,4 +59,12 @@ public interface MappingProcessor {
     /** Called when R8 records the final descriptor for the preceding method mapping. */
     default void processMethodResidualSignature(String signature) {
     }
+
+    /** Called when the mapping header declares the compiler name (e.g. {@code R8}). */
+    default void processCompiler(String compiler) {
+    }
+
+    /** Called when R8 marks the current mapped class as compiler-synthesized. */
+    default void processClassSynthesized(String newClassName) {
+    }
 }

@@ -41,6 +41,8 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
     private final Map<String, ClassDef> visitedClasses = Maps.newHashMap();
     private final Set<MethodReference> convertedCrossClassSources = Sets.newHashSet();
     private final Set<MethodReference> convertedCrossClassResiduals = Sets.newHashSet();
+    private boolean r8Compiler;
+    private final Set<String> r8SynthesizedClasses = Sets.newHashSet();
 
     public void setClassAnalyzer(ClassAnalyzer classAnalyzer) {
         this.classAnalyzer = classAnalyzer;
@@ -222,7 +224,8 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
      * returns those [firstPc, lastPc] ranges. Otherwise returns null.
      */
     public List<int[]> getInlineOnlyMatchedPcRanges(Method method) {
-        if (simpleRules == null || method == null) {
+        if (simpleRules == null || method == null || !r8Compiler
+                || !r8SynthesizedClasses.contains(method.getDefiningClass())) {
             return null;
         }
         final String oldType = getOriginClassType(method.getDefiningClass());
@@ -337,6 +340,20 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
     public final void processClassMapping(String className, String newClassName) {
         newTypeOldTypeMap.put(classNameToType(newClassName), classNameToType(className));
         oldTypeNewTypeMap.put(classNameToType(className), classNameToType(newClassName));
+    }
+
+    @Override
+    public void processCompiler(String compiler) {
+        if ("R8".equals(compiler)) {
+            r8Compiler = true;
+        }
+    }
+
+    @Override
+    public void processClassSynthesized(String newClassName) {
+        if (newClassName != null && !newClassName.isEmpty()) {
+            r8SynthesizedClasses.add(classNameToType(newClassName));
+        }
     }
 
     @Override

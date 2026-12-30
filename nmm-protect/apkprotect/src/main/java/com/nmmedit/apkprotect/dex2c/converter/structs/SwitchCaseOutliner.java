@@ -9,6 +9,7 @@ import com.android.tools.smali.dexlib2.builder.SwitchLabelElement;
 import com.android.tools.smali.dexlib2.builder.instruction.*;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import com.android.tools.smali.dexlib2.iface.ExceptionHandler;
+import com.android.tools.smali.dexlib2.iface.Field;
 import com.android.tools.smali.dexlib2.iface.Method;
 import com.android.tools.smali.dexlib2.iface.MethodImplementation;
 import com.android.tools.smali.dexlib2.iface.MethodParameter;
@@ -18,10 +19,12 @@ import com.android.tools.smali.dexlib2.iface.debug.LineNumber;
 import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction;
+import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.SwitchElement;
 import com.android.tools.smali.dexlib2.iface.instruction.SwitchPayload;
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction;
 import com.android.tools.smali.dexlib2.iface.instruction.formats.*;
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference;
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference;
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethod;
 import com.android.tools.smali.dexlib2.util.MethodUtil;
@@ -47,17 +50,34 @@ public final class SwitchCaseOutliner {
     private SwitchCaseOutliner() {
     }
 
+    public static final class OutlineResult {
+        public final Pair<List<? extends Method>, Method> methods;
+        public final int protectedTargets;
+        public final int totalTargets;
+
+        OutlineResult(Pair<List<? extends Method>, Method> methods,
+                      int protectedTargets,
+                      int totalTargets) {
+            this.methods = methods;
+            this.protectedTargets = protectedTargets;
+            this.totalTargets = totalTargets;
+        }
+    }
+
     @Nullable
-    public static Pair<List<? extends Method>, Method> tryOutline(
+    public static OutlineResult tryOutline(
             @Nonnull ClassDef classDef,
             @Nonnull Method method,
             @Nonnull List<int[]> matchedPcRanges,
             @Nonnull ClassAnalyzer classAnalyzer) {
-        // Only apply to synthetic R8 horizontal-merge classes and non-static non-constructor methods.
+        // Only apply to synthetic R8 horizontal-merge classes and non-static non-constructor
+        // non-synchronized methods.
         if (!AccessFlags.SYNTHETIC.isSet(classDef.getAccessFlags())) {
             return null;
         }
-        if (MethodUtil.isStatic(method) || MethodUtil.isConstructor(method)) {
+        if (MethodUtil.isStatic(method)
+                || MethodUtil.isConstructor(method)
+                || AccessFlags.SYNCHRONIZED.isSet(method.getAccessFlags())) {
             return null;
         }
         final MethodImplementation impl = method.getImplementation();
@@ -91,14 +111,22 @@ public final class SwitchCaseOutliner {
         offsets[n] = cursor;
         final int totalCodeUnits = cursor;
 
-        // Validate that all matched PC ranges fall within this method's code units.
+        // Validate that every matched PC range falls within this method and starts on an
+        // exact instruction offset (guards against accidentally interpreting line numbers as PCs).
         for (int[] range : matchedPcRanges) {
-            if (range[0] < 0 || range[1] < range[0] || range[1] >= totalCodeUnits) {
+            if (range[0] < 0 || range[1] < range[0] || range[1] >= totalCodeUnits
+                    || !offsetToIndex.containsKey(range[0])) {
                 return null;
             }
         }
 
         final int regCount = impl.getRegisterCount();
+        final String returnType = method.getReturnType();
+        final int resultWidth = (returnType.equals("J") || returnType.equals("D")) ? 2
+                : (returnType.equals("V") ? 0 : 1);
+        if (regCount < resultWidth) {
+            return null;
+        }
         final int paramRegCount = MethodUtil.getParameterRegisterCount(method);
         final int paramStartReg = regCount - paramRegCount;
         final int thisReg = paramStartReg;
@@ -114,7 +142,7 @@ public final class SwitchCaseOutliner {
                 switchIdx = i;
                 break;
             }
-            if (!isSafePreambleInstruction(insn, paramStartReg, thisAliases)) {
+            if (!isSafePreambleInstruction(classDef, insn, paramStartReg, thisAliases)) {
                 return null;
             }
         }
@@ -314,11 +342,27 @@ public final class SwitchCaseOutliner {
                 method.getDefiningClass(), method.getName(),
                 protectedTargets.size(), distinctTargets.size(), helperName);
 
-        return new Pair<>(Arrays.asList(shellMethod, shellNativeHelper), implMethod);
+        return new OutlineResult(
+                new Pair<>(Arrays.asList(shellMethod, shellNativeHelper), implMethod),
+                protectedTargets.size(),
+                distinctTargets.size());
+    }
+
+    private static boolean isFinalInstanceFieldOnClass(ClassDef classDef, FieldReference ref) {
+        if (!classDef.getType().equals(ref.getDefiningClass())) {
+            return false;
+        }
+        for (Field field : classDef.getInstanceFields()) {
+            if (field.getName().equals(ref.getName()) && field.getType().equals(ref.getType())) {
+                return AccessFlags.FINAL.isSet(field.getAccessFlags())
+                        && !AccessFlags.STATIC.isSet(field.getAccessFlags());
+            }
+        }
+        return false;
     }
 
     private static boolean isSafePreambleInstruction(
-            Instruction insn, int paramStartReg, Set<Integer> thisAliases) {
+            ClassDef classDef, Instruction insn, int paramStartReg, Set<Integer> thisAliases) {
         final Opcode op = insn.getOpcode();
         switch (op) {
             case NOP:
@@ -378,6 +422,12 @@ public final class SwitchCaseOutliner {
                 final int dst = iget.getRegisterA();
                 final int obj = iget.getRegisterB();
                 if (dst >= paramStartReg || !thisAliases.contains(obj)) return false;
+                if (!(insn instanceof ReferenceInstruction)
+                        || !(((ReferenceInstruction) insn).getReference() instanceof FieldReference)) {
+                    return false;
+                }
+                final FieldReference fieldRef = (FieldReference) ((ReferenceInstruction) insn).getReference();
+                if (!isFinalInstanceFieldOnClass(classDef, fieldRef)) return false;
                 thisAliases.remove(dst);
                 return true;
             }
@@ -532,10 +582,7 @@ public final class SwitchCaseOutliner {
             boolean isShell,
             @Nullable MethodReference helperRef) {
         final String returnType = method.getReturnType();
-        final int resultWidth = (returnType.equals("J") || returnType.equals("D")) ? 2
-                : (returnType.equals("V") ? 0 : 1);
-        final int effectiveRegCount = Math.max(regCount, resultWidth);
-        final MethodImplementationBuilder builder = new MethodImplementationBuilder(effectiveRegCount);
+        final MethodImplementationBuilder builder = new MethodImplementationBuilder(regCount);
 
         final String stubLabelName = isShell ? "__nmmp_call_protected" : "__nmmp_unreachable";
         final String topPayloadLabelName = "__nmmp_top_switch_payload";

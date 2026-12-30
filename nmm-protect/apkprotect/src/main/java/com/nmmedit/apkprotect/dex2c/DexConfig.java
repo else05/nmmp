@@ -28,6 +28,9 @@ public class DexConfig {
     private int matchedClassCount;
     private int matchedMethodCount;
     private int skippedEmptyMethodCount;
+    private int outlinedSwitchMethodCount;
+    private int outlinedProtectedTargetCount;
+    private int outlinedTotalTargetCount;
 
     public DexConfig(File outputDir, String dexFileName) {
         this.outputDir = outputDir;
@@ -102,6 +105,26 @@ public class DexConfig {
 
     public int getSkippedEmptyMethodCount() {
         return skippedEmptyMethodCount;
+    }
+
+    public void setOutlinedSwitchStats(int outlinedSwitchMethodCount,
+                                       int outlinedProtectedTargetCount,
+                                       int outlinedTotalTargetCount) {
+        this.outlinedSwitchMethodCount = outlinedSwitchMethodCount;
+        this.outlinedProtectedTargetCount = outlinedProtectedTargetCount;
+        this.outlinedTotalTargetCount = outlinedTotalTargetCount;
+    }
+
+    public int getOutlinedSwitchMethodCount() {
+        return outlinedSwitchMethodCount;
+    }
+
+    public int getOutlinedProtectedTargetCount() {
+        return outlinedProtectedTargetCount;
+    }
+
+    public int getOutlinedTotalTargetCount() {
+        return outlinedTotalTargetCount;
     }
 
     /**

@@ -75,6 +75,9 @@ public class Dex2c {
         int skippedEmptyMethodCount = 0;
         int convertedClassCount = 0;
         int convertedMethodCount = 0;
+        int outlinedSwitchMethodCount = 0;
+        int outlinedProtectedTargetCount = 0;
+        int outlinedTotalTargetCount = 0;
 
         for (File file : dexFiles) {
             final DexConfig config = handleDex(
@@ -91,6 +94,9 @@ public class Dex2c {
             skippedEmptyMethodCount += config.getSkippedEmptyMethodCount();
             convertedClassCount += config.getShellMethods().keySet().size();
             convertedMethodCount += config.getShellMethods().size();
+            outlinedSwitchMethodCount += config.getOutlinedSwitchMethodCount();
+            outlinedProtectedTargetCount += config.getOutlinedProtectedTargetCount();
+            outlinedTotalTargetCount += config.getOutlinedTotalTargetCount();
 
             //不需要给外部
             config.setShellMethods(null);
@@ -98,7 +104,8 @@ public class Dex2c {
             globalConfig.addDexConfig(config);
         }
         printConversionStats(matchedClassCount, matchedMethodCount, skippedEmptyMethodCount,
-                convertedClassCount, convertedMethodCount);
+                convertedClassCount, convertedMethodCount,
+                outlinedSwitchMethodCount, outlinedProtectedTargetCount, outlinedTotalTargetCount);
         printConversionReport(filter);
         globalConfig.generateJniInitCode();
         return globalConfig;
@@ -108,12 +115,18 @@ public class Dex2c {
                                              int matchedMethodCount,
                                              int skippedEmptyMethodCount,
                                              int convertedClassCount,
-                                             int convertedMethodCount) {
+                                             int convertedMethodCount,
+                                             int outlinedSwitchMethodCount,
+                                             int outlinedProtectedTargetCount,
+                                             int outlinedTotalTargetCount) {
         System.out.printf("[nmmp] Matched:       classes=%d, methods=%d%n",
                 matchedClassCount, matchedMethodCount);
         System.out.printf("[nmmp] Skipped empty: methods=%d%n", skippedEmptyMethodCount);
         System.out.printf("[nmmp] Converted:     classes=%d, methods=%d%n",
                 convertedClassCount, convertedMethodCount);
+        System.out.printf("[nmmp] Switch split:  methods=%d (protected targets=%d/%d, kept in DEX=%d)%n",
+                outlinedSwitchMethodCount, outlinedProtectedTargetCount, outlinedTotalTargetCount,
+                outlinedTotalTargetCount - outlinedProtectedTargetCount);
     }
 
     private static void printConversionReport(ClassAndMethodFilter filter) {
@@ -171,7 +184,9 @@ public class Dex2c {
         globalDexConfig.addDexConfig(dexConfig);
         printConversionStats(dexConfig.getMatchedClassCount(), dexConfig.getMatchedMethodCount(),
                 dexConfig.getSkippedEmptyMethodCount(),
-                dexConfig.getShellMethods().keySet().size(), dexConfig.getShellMethods().size());
+                dexConfig.getShellMethods().keySet().size(), dexConfig.getShellMethods().size(),
+                dexConfig.getOutlinedSwitchMethodCount(), dexConfig.getOutlinedProtectedTargetCount(),
+                dexConfig.getOutlinedTotalTargetCount());
         printConversionReport(filter);
 
         globalDexConfig.generateJniInitCode();
@@ -258,6 +273,9 @@ public class Dex2c {
         int matchedClassCount = 0;
         int matchedMethodCount = 0;
         int skippedEmptyMethodCount = 0;
+        int outlinedSwitchMethodCount = 0;
+        int outlinedProtectedTargetCount = 0;
+        int outlinedTotalTargetCount = 0;
 
         for (final ClassDef classDef : originDexFile.getClasses()) {
             if (filter.acceptClass(classDef)) {
@@ -293,7 +311,14 @@ public class Dex2c {
                             final List<int[]> inlinePcRanges =
                                     ((ProguardMappingConfig) filter).getInlineOnlyMatchedPcRanges(method);
                             if (inlinePcRanges != null) {
-                                pair = SwitchCaseOutliner.tryOutline(classDef, method, inlinePcRanges, classAnalyzer);
+                                final SwitchCaseOutliner.OutlineResult outlined =
+                                        SwitchCaseOutliner.tryOutline(classDef, method, inlinePcRanges, classAnalyzer);
+                                if (outlined != null) {
+                                    pair = outlined.methods;
+                                    outlinedSwitchMethodCount++;
+                                    outlinedProtectedTargetCount += outlined.protectedTargets;
+                                    outlinedTotalTargetCount += outlined.totalTargets;
+                                }
                             }
                         }
                         if (pair == null) {
@@ -357,6 +382,8 @@ public class Dex2c {
         config.setShellMethods(shellMethods);
         config.setMatchedStats(matchedClassCount, matchedMethodCount);
         config.setSkippedEmptyMethodCount(skippedEmptyMethodCount);
+        config.setOutlinedSwitchStats(outlinedSwitchMethodCount,
+                outlinedProtectedTargetCount, outlinedTotalTargetCount);
 
         //写入需要运行的dex
         shellDexPool.writeTo(new FileDataStore(config.getShellDexFile()));

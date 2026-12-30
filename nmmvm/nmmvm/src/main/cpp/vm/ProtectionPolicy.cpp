@@ -43,6 +43,9 @@ NmmpProtectionEntryGuard nmmpProtectionEntryGuard = {};
 extern "C" __attribute__((noinline)) uint64_t nmmpMonotonicNanosHwSlow(void) {
     return nmmpMonotonicNanosHw();
 }
+extern "C" __attribute__((noinline)) uint64_t nmmpMonotonicNanosEntrySlow(void) {
+    return nmmpMonotonicNanosFast(&nmmpProtectionEntryGuard);
+}
 #endif
 
 namespace {
@@ -144,7 +147,7 @@ static void logEvidence(const NmmpProtectionEvidence &evidence, uint32_t flags, 
 #endif
 
 static uint64_t monotonicNanos() {
-    return nmmpMonotonicNanosHw();
+    return nmmpMonotonicNanosFast(&nmmpProtectionEntryGuard);
 }
 
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
@@ -1248,6 +1251,19 @@ static bool allowCallImpl(JNIEnv *env, bool sensitive, uint64_t nowNanos) {
 }  // namespace
 
 extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    {
+        uint64_t freq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq >= UINT64_C(1000) && freq <= UINT64_C(10000000000)) {
+            const uint64_t mult = static_cast<uint64_t>(
+                    (static_cast<unsigned __int128>(UINT64_C(1000000000)) << 32u) / freq);
+            if (mult != 0) {
+                __atomic_store_n(&nmmpProtectionEntryGuard.nsPerTickQ32, mult, __ATOMIC_RELEASE);
+            }
+        }
+    }
+#endif
     NMMP_CHECK_TIMER("StartupInitialize");
     if (env && env->ExceptionCheck()) return false;
     if (nmmpProtectionRecheckMillis() == 0) return false;
@@ -1321,16 +1337,6 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
     sample(env, context, false, false);
 #endif
     const uint64_t completed = monotonicNanos();
-#if defined(__ANDROID__) && defined(__aarch64__)
-    {
-        uint64_t freq = 0;
-        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
-        if (freq != 0) {
-            const uint64_t mult = static_cast<uint64_t>((static_cast<unsigned __int128>(UINT64_C(1000000000)) << 32u) / freq);
-            __atomic_store_n(&nmmpProtectionEntryGuard.nsPerTickQ32, mult, __ATOMIC_RELEASE);
-        }
-    }
-#endif
     __atomic_store_n(&gStartedNanos, completed, __ATOMIC_RELEASE);
     __atomic_store_n(&gLastCheckNanos, completed, __ATOMIC_RELEASE);
     __atomic_store_n(&gClockUnavailable, completed == 0, __ATOMIC_RELEASE);

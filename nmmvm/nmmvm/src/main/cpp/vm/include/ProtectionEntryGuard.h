@@ -57,6 +57,7 @@ extern "C" {
 extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
 #if defined(__ANDROID__) && defined(__aarch64__)
 uint64_t nmmpMonotonicNanosHwSlow(void);
+uint64_t nmmpMonotonicNanosEntrySlow(void);
 #endif
 #ifdef __cplusplus
 }
@@ -85,7 +86,7 @@ static inline uint64_t nmmpMonotonicNanosFast(const NmmpProtectionEntryGuard *gu
 #endif
 
 #if defined(__ANDROID__) && defined(__aarch64__)
-#define NMMP_ENTRY_GUARD_CLOCK_SLOW(guard_) nmmpMonotonicNanosHwSlow()
+#define NMMP_ENTRY_GUARD_CLOCK_SLOW(guard_) nmmpMonotonicNanosEntrySlow()
 #else
 #define NMMP_ENTRY_GUARD_CLOCK_SLOW(guard_) nmmpMonotonicNanosFast(guard_)
 #endif

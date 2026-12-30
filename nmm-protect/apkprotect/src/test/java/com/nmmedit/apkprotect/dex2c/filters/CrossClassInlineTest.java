@@ -136,15 +136,21 @@ public class CrossClassInlineTest {
         mb.addInstruction(new BuilderPackedSwitchPayload(0, Arrays.asList(mb.getLabel("case0"), mb.getLabel("case1"))));
 
         MethodImplementation impl = mb.getMethodImplementation();
+        ImmutableField finalIdField = new ImmutableField("Lx;", "id", "I",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.FINAL.getValue(),
+                null, Collections.emptySet(), Collections.emptySet());
         ImmutableMethod runMethod = new ImmutableMethod("Lx;", "run", Collections.emptyList(), "V",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.FINAL.getValue(),
                 Collections.emptySet(), Collections.emptySet(), impl);
         ImmutableClassDef synthClass = new ImmutableClassDef("Lx;",
                 AccessFlags.PUBLIC.getValue() | AccessFlags.FINAL.getValue() | AccessFlags.SYNTHETIC.getValue(),
                 "Ljava/lang/Object;", Collections.singletonList("Ljava/lang/Runnable;"),
-                null, Collections.emptyList(), Collections.emptyList(), Collections.singletonList(runMethod));
+                null, Collections.emptyList(), Collections.singletonList(finalIdField),
+                Collections.singletonList(runMethod));
 
-        String mapping = "androidx.UiLambda -> x:\n"
+        String mapping = "# compiler: R8\n"
+                + "androidx.UiLambda -> x:\n"
+                + "  # {\"id\":\"com.android.tools.r8.synthesized\"}\n"
                 + "    8:11:void example.Secret.work():10:10 -> run\n"
                 + "    8:11:void run():0 -> run\n"
                 + "    12:15:void androidx.compose.Ui.tick():20:20 -> run\n"
@@ -160,9 +166,12 @@ public class CrossClassInlineTest {
         assertNotNull(pcRanges);
         assertEquals(1, pcRanges.size());
 
-        Pair<List<? extends Method>, Method> split = SwitchCaseOutliner.tryOutline(
+        SwitchCaseOutliner.OutlineResult outlined = SwitchCaseOutliner.tryOutline(
                 synthClass, runMethod, pcRanges, new ClassAnalyzer());
-        assertNotNull(split);
+        assertNotNull(outlined);
+        assertEquals(1, outlined.protectedTargets);
+        assertEquals(3, outlined.totalTargets);
+        Pair<List<? extends Method>, Method> split = outlined.methods;
         assertEquals(2, split.first.size());
         Method shellRun = split.first.get(0);
         Method shellHelper = split.first.get(1);
@@ -202,7 +211,30 @@ public class CrossClassInlineTest {
         assertTrue("Protected case must be present in VMP impl", implCallsSecret);
         assertFalse("Unprotected UI case must be stripped from VMP impl", implCallsUi);
 
-        // Fallback check: if DEX has LineNumber debug items, outliner must decline (return null).
+        // Safety checks:
+        // 1) Non-R8 mapping (missing R8 compiler/synthesized metadata) must not be treated as PC-mapped.
+        String nonR8Mapping = "androidx.UiLambda -> x:\n"
+                + "    8:11:void example.Secret.work():10:10 -> run\n"
+                + "    8:11:void run():0 -> run\n";
+        ProguardMappingConfig nonR8Filter = new ProguardMappingConfig(new BasicKeepConfig(),
+                new MappingReader(new ByteArrayInputStream(nonR8Mapping.getBytes(StandardCharsets.UTF_8))), rules);
+        assertNull(nonR8Filter.getInlineOnlyMatchedPcRanges(runMethod));
+
+        // 2) Range not starting on an exact instruction boundary (e.g. pc 9 is inside 3-unit invoke at pc 8) must decline.
+        assertNull(SwitchCaseOutliner.tryOutline(
+                synthClass, runMethod, Collections.singletonList(new int[]{9, 11}), new ClassAnalyzer()));
+
+        // 3) Mutable (non-final) switch field must decline (prevents splitting coroutine/state-machine classes).
+        ImmutableField mutableIdField = new ImmutableField("Lx;", "id", "I",
+                AccessFlags.PUBLIC.getValue(), null, Collections.emptySet(), Collections.emptySet());
+        ImmutableClassDef mutableSynthClass = new ImmutableClassDef("Lx;",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.FINAL.getValue() | AccessFlags.SYNTHETIC.getValue(),
+                "Ljava/lang/Object;", Collections.singletonList("Ljava/lang/Runnable;"),
+                null, Collections.emptyList(), Collections.singletonList(mutableIdField),
+                Collections.singletonList(runMethod));
+        assertNull(SwitchCaseOutliner.tryOutline(mutableSynthClass, runMethod, pcRanges, new ClassAnalyzer()));
+
+        // 4) DEX with LineNumber debug items must decline.
         MethodImplementationBuilder withLine = new MethodImplementationBuilder(2);
         withLine.addLineNumber(10);
         withLine.addInstruction(new BuilderInstruction22c(Opcode.IGET, 0, 1, idField));

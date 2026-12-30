@@ -34,12 +34,27 @@ public class MappingReader {
         try (BufferedReader reader = new BufferedReader(getMappingReader())
         ) {
             ClassMapping classMapping = null;
+            boolean inClassHeader = false;
             boolean previousWasMethod = false;
             String line;
             while ((line = reader.readLine()) != null) {
                 line = line.trim();
                 if (line.startsWith("#")) {
-                    if (previousWasMethod && line.contains("com.android.tools.r8.residualsignature")) {
+                    if (classMapping == null && line.startsWith("# compiler:")) {
+                        final String compiler = line.substring("# compiler:".length()).trim();
+                        if (!compiler.isEmpty()) {
+                            processor.processCompiler(compiler);
+                        }
+                    } else if (classMapping != null && inClassHeader && line.contains("com.android.tools.r8.synthesized")) {
+                        try {
+                            JsonObject metadata = JsonParser.parseString(line.substring(1).trim()).getAsJsonObject();
+                            if ("com.android.tools.r8.synthesized".equals(metadata.get("id").getAsString())) {
+                                processor.processClassSynthesized(classMapping.newClassName);
+                            }
+                        } catch (RuntimeException ignored) {
+                            // Optional metadata does not prevent parsing the mapping body.
+                        }
+                    } else if (previousWasMethod && line.contains("com.android.tools.r8.residualsignature")) {
                         String signature = null;
                         try {
                             JsonObject metadata = JsonParser.parseString(line.substring(1).trim()).getAsJsonObject();
@@ -57,14 +72,17 @@ public class MappingReader {
                 }
                 if (line.endsWith(":")) {
                     classMapping = processClassMapping(line, processor);
+                    inClassHeader = classMapping != null;
                     previousWasMethod = false;
                 } else if (classMapping != null) {
+                    inClassHeader = false;
                     previousWasMethod = processClassMemberMapping(
                             classMapping.className,
                             classMapping.newClassName,
                             line,
                             processor);
                 } else {
+                    inClassHeader = false;
                     previousWasMethod = false;
                 }
             }

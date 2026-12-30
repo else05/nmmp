@@ -39,6 +39,12 @@ void vmInterpretReader(void);
 
 NmmpProtectionEntryGuard nmmpProtectionEntryGuard = {};
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+extern "C" __attribute__((noinline)) uint64_t nmmpMonotonicNanosHwSlow(void) {
+    return nmmpMonotonicNanosHw();
+}
+#endif
+
 namespace {
 
 // A legal decision is non-zero and carries an independently encoded inverse.
@@ -94,8 +100,6 @@ static bool gWorkerRunning;
 static bool gWorkerPending;
 static bool gWorkerStop;
 static bool gWorkerStopping;
-// Reused single-writer snapshot buffer for startup + background worker rounds (~416 KB).
-static NmmpMapsSnapshot *gSampleMaps;
 
 #if defined(NMMP_DIAGNOSTICS) && NMMP_DIAGNOSTICS
 static uint64_t gDiagnosticRound;
@@ -556,41 +560,51 @@ static uint8_t lower(uint8_t value) {
     return value >= 'A' && value <= 'Z' ? static_cast<uint8_t>(value + ('a' - 'A')) : value;
 }
 
-static bool containsEncoded(const char *data,
-                            size_t size,
-                            const uint8_t *encoded,
-                            size_t encodedSize,
-                            bool forbidPrecedingE) {
-    if (encodedSize == 0 || encodedSize > size) return false;
-    for (size_t i = 0; i + encodedSize <= size; ++i) {
-        if (forbidPrecedingE && i > 0 && lower(static_cast<uint8_t>(data[i - 1])) == 'e') continue;
-        size_t j = 0;
-        while (j < encodedSize && (lower(static_cast<uint8_t>(data[i + j])) ^ 0x5a) == encoded[j]) ++j;
-        if (j == encodedSize) return true;
+static bool matchesEncodedAt(const char *data, size_t size, size_t pos,
+                             const uint8_t *encoded, size_t encodedSize) {
+    if (pos + encodedSize > size) return false;
+    for (size_t j = 1; j < encodedSize; ++j) {
+        if ((lower(static_cast<uint8_t>(data[pos + j])) ^ 0x5a) != encoded[j]) return false;
     }
-    return false;
+    return true;
 }
 
 static void scanInjectedMaps(const NmmpMapsSnapshot *snapshot, bool *injected) {
-    static const uint8_t patterns[][9] = {
-            {0x3c,0x28,0x33,0x3e,0x3b},                  // frida
-            {0x22,0x2a,0x35,0x29,0x3f,0x3e},             // xposed
-            {0x29,0x2f,0x38,0x29,0x2e,0x28,0x3b,0x2e,0x3f}, // substrate
-            {0x20,0x23,0x3d,0x33,0x29,0x31},             // zygisk
-            {0x37,0x3b,0x3d,0x33,0x29,0x31},             // magisk
-            {0x29,0x3b,0x34,0x3e,0x32,0x35,0x35,0x31}    // sandhook
-    };
-    static const uint8_t lengths[] = {5, 6, 9, 6, 6, 8};
+    static const uint8_t kFrida[]     = {0x3c,0x28,0x33,0x3e,0x3b};                  // frida (5)
+    static const uint8_t kXposed[]    = {0x22,0x2a,0x35,0x29,0x3f,0x3e};             // xposed (6)
+    static const uint8_t kSubstrate[] = {0x29,0x2f,0x38,0x29,0x2e,0x28,0x3b,0x2e,0x3f}; // substrate (9)
+    static const uint8_t kZygisk[]    = {0x20,0x23,0x3d,0x33,0x29,0x31};             // zygisk (6)
+    static const uint8_t kMagisk[]    = {0x37,0x3b,0x3d,0x33,0x29,0x31};             // magisk (6)
+    static const uint8_t kSandhook[]  = {0x29,0x3b,0x34,0x3e,0x32,0x35,0x35,0x31};   // sandhook (8)
     *injected = false;
     for (size_t entry = 0; entry < snapshot->count && !*injected; ++entry) {
         if (!(snapshot->entries[entry].permissions & NMMP_MAP_EXEC)) continue;
         const char *name = nmmpMappingName(snapshot, snapshot->entries + entry);
         if (!name || !*name) continue;
         const size_t size = std::strlen(name);
-        for (size_t i = 0; i < sizeof(lengths); ++i) {
-            if (containsEncoded(name, size, patterns[i], lengths[i], i == 1)) {
-                *injected = true;
-                break;
+        if (size < 5u) continue;
+        for (size_t i = 0; i + 5u <= size; ++i) {
+            const uint8_t c = lower(static_cast<uint8_t>(name[i]));
+            switch (c) {
+                case 'f':
+                    if (matchesEncodedAt(name, size, i, kFrida, sizeof(kFrida))) { *injected = true; return; }
+                    break;
+                case 'x':
+                    if (!(i > 0 && lower(static_cast<uint8_t>(name[i - 1])) == 'e')
+                            && matchesEncodedAt(name, size, i, kXposed, sizeof(kXposed))) { *injected = true; return; }
+                    break;
+                case 's':
+                    if (matchesEncodedAt(name, size, i, kSubstrate, sizeof(kSubstrate))
+                            || matchesEncodedAt(name, size, i, kSandhook, sizeof(kSandhook))) { *injected = true; return; }
+                    break;
+                case 'z':
+                    if (matchesEncodedAt(name, size, i, kZygisk, sizeof(kZygisk))) { *injected = true; return; }
+                    break;
+                case 'm':
+                    if (matchesEncodedAt(name, size, i, kMagisk, sizeof(kMagisk))) { *injected = true; return; }
+                    break;
+                default:
+                    break;
             }
         }
     }
@@ -878,6 +892,7 @@ static void sample(JNIEnv *env, jobject context,
     }
 
     // Share one /proc/self/maps and one dl_iterate_phdr snapshot across the entire round.
+    // Ephemeral mmap/munmap avoids holding ~426 KB of Private Dirty RAM permanently between scans.
     NmmpMapsSnapshot *sharedMaps = nullptr;
     NmmpLoadedModules sharedModules = {};
     bool mapsReady = false;
@@ -887,10 +902,9 @@ static void sample(JNIEnv *env, jobject context,
         NmmpCheckStatus origins = NMMP_CHECK_UNKNOWN;
         {
             NMMP_CHECK_TIMER("MapsTotal");
-            if (!gSampleMaps) {
-                gSampleMaps = static_cast<NmmpMapsSnapshot *>(std::malloc(sizeof(NmmpMapsSnapshot)));
-            }
-            sharedMaps = gSampleMaps;
+            void *mapsMem = mmap(nullptr, sizeof(NmmpMapsSnapshot),
+                                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            sharedMaps = (mapsMem != MAP_FAILED) ? static_cast<NmmpMapsSnapshot *>(mapsMem) : nullptr;
             if (sharedMaps) {
                 {
                     NMMP_CHECK_TIMER("ProcessMaps");
@@ -968,6 +982,10 @@ static void sample(JNIEnv *env, jobject context,
     }
     applyArtEvidence(&result, mapsReady ? sharedMaps : nullptr, modulesReady ? &sharedModules : nullptr);
     nmmpFreeLoadedModules(&sharedModules);
+    if (sharedMaps) {
+        munmap(sharedMaps, sizeof(NmmpMapsSnapshot));
+        sharedMaps = nullptr;
+    }
     // In ENFORCE mode, permanently blacklist on debug, Frida/Xposed injection, or code/ART tampering.
     static const uint32_t kBlacklistReasons =
             NMMP_REASON_DEBUG
@@ -1110,12 +1128,13 @@ static void *runCheck(void *) {
     return nullptr;
 }
 
-static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
+static bool requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
     const uint64_t now = nowHint ? nowHint : monotonicNanos();
-    if (!now) {
+    if (__builtin_expect(!now, 0)) {
         if (__atomic_exchange_n(&gClockUnavailable, 1, __ATOMIC_ACQ_REL) == 0) refreshEncodedPoison();
-        return;
+        return true;
     }
+    bool touched = false;
     // Stack evidence must come from the business thread, not the worker, and
     // uses its own cadence so non-sensitive traffic cannot starve it.
     if (sensitive) {
@@ -1126,6 +1145,7 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             const uint64_t rechecked = __atomic_load_n(&gLastStackCheckNanos, __ATOMIC_ACQUIRE);
             if (!rechecked || now < rechecked || now - rechecked >= intervalNanos(now)) {
+                touched = true;
                 NMMP_CHECK_TIMER("CallerStack");
                 const NmmpCheckStatus stack = nmmpCheckFrameworkStack(env);
                 if (env && env->ExceptionCheck()) {
@@ -1142,12 +1162,14 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
     }
     const uint64_t previous = __atomic_load_n(&gLastCheckNanos, __ATOMIC_ACQUIRE);
     const uint64_t retry = __atomic_load_n(&gRetryNanos, __ATOMIC_ACQUIRE);
-    if (retry && now >= retry && now - retry < intervalNanos(now)) return;
-    if (!__atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE)
-            && now >= previous && now - previous < intervalNanos(now)) return;
+    const uint64_t interval = intervalNanos(now);
+    if (retry && now >= retry && now - retry < interval) return touched;
+    if (__builtin_expect(!__atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE)
+            && now >= previous && now - previous < interval, 1)) return touched;
     uint32_t expected = 0;
     if (!__atomic_compare_exchange_n(&gSampling, &expected, 1, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return touched;
+    touched = true;
     const uint64_t completed = __atomic_load_n(&gLastCheckNanos, __ATOMIC_ACQUIRE);
     const uint64_t current = monotonicNanos();
     if (!current || (!__atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE)
@@ -1156,18 +1178,18 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
             refreshEncodedPoison();
         }
         __atomic_store_n(&gSampling, 0, __ATOMIC_RELEASE);
-        return;
+        return true;
     }
     if (env && env->ExceptionCheck()) {
         __atomic_store_n(&gSampling, 0, __ATOMIC_RELEASE);
-        return;
+        return true;
     }
     __atomic_store_n(&gRetryNanos, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&gWorkerMutex);
     if (gWorkerStopping) {
         pthread_mutex_unlock(&gWorkerMutex);
         __atomic_store_n(&gSampling, 0, __ATOMIC_RELEASE);
-        return;
+        return true;
     }
     gWorkerPending = true;
     if (!gWorkerRunning) {
@@ -1175,6 +1197,7 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
         pthread_attr_t attributes;
         int error = pthread_attr_init(&attributes);
         if (!error) {
+            (void)pthread_attr_setstacksize(&attributes, 256u * 1024u);
             error = pthread_create(&gWorkerThread, &attributes, runCheck, nullptr);
             pthread_attr_destroy(&attributes);
         }
@@ -1186,12 +1209,40 @@ static void requestCheck(JNIEnv *env, bool sensitive, uint64_t nowHint) {
             __atomic_store_n(&gRetryNanos, current, __ATOMIC_RELEASE);
             __atomic_store_n(&gSampling, 0, __ATOMIC_RELEASE);
             // No synchronous fallback on a business thread.
-            return;
+            return true;
         }
     } else {
         pthread_cond_signal(&gWorkerCond);
     }
     pthread_mutex_unlock(&gWorkerMutex);
+    return true;
+}
+
+static bool allowCallImpl(JNIEnv *env, bool sensitive, uint64_t nowNanos) {
+    if (__builtin_expect(env && env->ExceptionCheck(), 0)) return false;
+    if (__builtin_expect(!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE), 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&nmmpProtectionEntryGuard.failed, __ATOMIC_ACQUIRE) != 0, 0)) {
+        markIntegrityFailureState();
+        return false;
+    }
+    NmmpProtectionState state;
+    uint32_t reasons;
+    if (__builtin_expect(!loadDecision(&state, &reasons), 0)) return false;
+    if (__builtin_expect(state == NMMP_PROTECTION_INTEGRITY_FAILURE, 0)) return false;
+    if (__builtin_expect(requestCheck(env, sensitive, nowNanos), 0)) {
+        return (!env || !env->ExceptionCheck()) && decision();
+    }
+    if (__builtin_expect(__atomic_load_n(&gClockUnavailable, __ATOMIC_ACQUIRE) != 0, 0)) return false;
+    const uint32_t flags = nmmpProtectionPolicyFlags();
+    const int nativeIntegrity = __atomic_load_n(&gNativeIntegrity, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(nativeIntegrity != NMMP_NATIVE_MATCH, 0)) {
+        if (!(nativeIntegrity == NMMP_NATIVE_UNAVAILABLE && !(flags & NMMP_POLICY_ENFORCE))) {
+            return false;
+        }
+    }
+    if (__builtin_expect((flags & NMMP_POLICY_ENFORCE)
+            && __atomic_load_n(&gCallerStackStatus, __ATOMIC_ACQUIRE) == NMMP_CHECK_SIGNAL, 0)) return false;
+    return integrityLatchReady() && nmmpProtectionAllowState(flags, state);
 }
 
 }  // namespace
@@ -1270,6 +1321,16 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
     sample(env, context, false, false);
 #endif
     const uint64_t completed = monotonicNanos();
+#if defined(__ANDROID__) && defined(__aarch64__)
+    {
+        uint64_t freq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        if (freq != 0) {
+            const uint64_t mult = static_cast<uint64_t>((static_cast<unsigned __int128>(UINT64_C(1000000000)) << 32u) / freq);
+            __atomic_store_n(&nmmpProtectionEntryGuard.nsPerTickQ32, mult, __ATOMIC_RELEASE);
+        }
+    }
+#endif
     __atomic_store_n(&gStartedNanos, completed, __ATOMIC_RELEASE);
     __atomic_store_n(&gLastCheckNanos, completed, __ATOMIC_RELEASE);
     __atomic_store_n(&gClockUnavailable, completed == 0, __ATOMIC_RELEASE);
@@ -1291,35 +1352,19 @@ extern "C" bool nmmpProtectionPolicyInitialize(JNIEnv *env, jobject context) {
 }
 
 extern "C" bool nmmpProtectionAllowCall(JNIEnv *env) {
-    if (env && env->ExceptionCheck()) return false;
-    if (!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) return false;
-    if (nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE) return false;
-    requestCheck(env, false, 0);
-    return (!env || !env->ExceptionCheck()) && decision();
+    return allowCallImpl(env, false, 0);
 }
 
 extern "C" bool nmmpProtectionAllowCallAt(JNIEnv *env, uint64_t nowNanos) {
-    if (env && env->ExceptionCheck()) return false;
-    if (!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) return false;
-    if (nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE) return false;
-    requestCheck(env, false, nowNanos);
-    return (!env || !env->ExceptionCheck()) && decision();
+    return allowCallImpl(env, false, nowNanos);
 }
 
 extern "C" bool nmmpProtectionVerifySensitiveCall(JNIEnv *env) {
-    if (env && env->ExceptionCheck()) return false;
-    if (!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) return false;
-    if (nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE) return false;
-    requestCheck(env, true, 0);
-    return (!env || !env->ExceptionCheck()) && decision();
+    return allowCallImpl(env, true, 0);
 }
 
 extern "C" bool nmmpProtectionVerifySensitiveCallAt(JNIEnv *env, uint64_t nowNanos) {
-    if (env && env->ExceptionCheck()) return false;
-    if (!__atomic_load_n(&gInitialized, __ATOMIC_ACQUIRE)) return false;
-    if (nmmpProtectionLastState() == NMMP_PROTECTION_INTEGRITY_FAILURE) return false;
-    requestCheck(env, true, nowNanos);
-    return (!env || !env->ExceptionCheck()) && decision();
+    return allowCallImpl(env, true, nowNanos);
 }
 
 extern "C" void nmmpProtectionMarkIntegrityFailure(void) {
@@ -1335,8 +1380,6 @@ extern "C" void nmmpProtectionPolicyShutdown(void) {
         return;
     }
     if (!gWorkerRunning) {
-        std::free(gSampleMaps);
-        gSampleMaps = nullptr;
         pthread_mutex_unlock(&gWorkerMutex);
         return;
     }
@@ -1351,8 +1394,6 @@ extern "C" void nmmpProtectionPolicyShutdown(void) {
     gWorkerPending = false;
     gWorkerStop = false;
     gWorkerStopping = false;
-    std::free(gSampleMaps);
-    gSampleMaps = nullptr;
     pthread_mutex_unlock(&gWorkerMutex);
 }
 

@@ -62,7 +62,9 @@ bool nmmpVerifySignedArtifactApkWithProof(int fd, const uint8_t *public_key, siz
                 && nmmpVerifyArtifactApkCapture(fd, entries, count, outerIndex, &outerImage)
                 && nmmpPrepareOuterImageFromBuffer(&outerModule, &libcModule,
                     outerImage, static_cast<size_t>(entries[outerIndex].size));
-        std::free(outerImage);
+        if (outerImage) {
+            nmmpFreeArtifactBuffer(outerImage, static_cast<size_t>(entries[outerIndex].size));
+        }
     }
 #else
     if (verified) {

@@ -2,10 +2,19 @@ package com.nmmedit.apkprotect.dex2c.filters;
 
 import com.android.tools.smali.dexlib2.AccessFlags;
 import com.android.tools.smali.dexlib2.Opcode;
+import com.android.tools.smali.dexlib2.builder.MethodImplementationBuilder;
+import com.android.tools.smali.dexlib2.builder.instruction.*;
+import com.android.tools.smali.dexlib2.iface.Method;
+import com.android.tools.smali.dexlib2.iface.MethodImplementation;
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction;
 import com.android.tools.smali.dexlib2.immutable.*;
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x;
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference;
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference;
 import com.nmmedit.apkprotect.deobfus.MappingReader;
 import com.nmmedit.apkprotect.dex2c.converter.ClassAnalyzer;
+import com.nmmedit.apkprotect.dex2c.converter.structs.SwitchCaseOutliner;
+import com.nmmedit.apkprotect.util.Pair;
 import com.android.tools.smali.dexlib2.iface.ClassDef;
 import org.junit.Test;
 import java.io.*;
@@ -100,6 +109,113 @@ public class CrossClassInlineTest {
             filter.onMethodConverted(a);
             assertTrue(report(filter).contains("R8 cross-class inline: source methods=1, residual methods=1"));
         }
+    }
+
+    @Test public void outlinesOnlyMatchedSwitchCasesInMergedSyntheticClass() throws Exception {
+        // Build a synthetic class with packed-switch(this.$r8$classId):
+        // case 0 (protected): calls Secret.work() and returns
+        // case 1 (unprotected UI): calls ComposeUi.tick() and returns
+        // default (unprotected): returns
+        ImmutableFieldReference idField = new ImmutableFieldReference("Lx;", "id", "I");
+        ImmutableMethodReference secretCall = new ImmutableMethodReference("LSecret;", "work", Collections.emptyList(), "V");
+        ImmutableMethodReference uiCall = new ImmutableMethodReference("LUi;", "tick", Collections.emptyList(), "V");
+
+        MethodImplementationBuilder mb = new MethodImplementationBuilder(20); // v0..v18 locals, v19=this (>15 tests INVOKE_DIRECT_RANGE)
+        mb.addInstruction(new BuilderInstruction22x(Opcode.MOVE_OBJECT_FROM16, 0, 19));    // pc 0..1
+        mb.addInstruction(new BuilderInstruction22c(Opcode.IGET, 1, 0, idField));          // pc 2..3
+        mb.addInstruction(new BuilderInstruction31t(Opcode.PACKED_SWITCH, 1, mb.getLabel("sw"))); // pc 4..6
+        mb.addLabel("def");
+        mb.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));                   // pc 7
+        mb.addLabel("case0");
+        mb.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0, secretCall)); // pc 8..10
+        mb.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));                   // pc 11
+        mb.addLabel("case1");
+        mb.addInstruction(new BuilderInstruction35c(Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0, uiCall));     // pc 12..14
+        mb.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));                   // pc 15
+        mb.addLabel("sw");
+        mb.addInstruction(new BuilderPackedSwitchPayload(0, Arrays.asList(mb.getLabel("case0"), mb.getLabel("case1"))));
+
+        MethodImplementation impl = mb.getMethodImplementation();
+        ImmutableMethod runMethod = new ImmutableMethod("Lx;", "run", Collections.emptyList(), "V",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.FINAL.getValue(),
+                Collections.emptySet(), Collections.emptySet(), impl);
+        ImmutableClassDef synthClass = new ImmutableClassDef("Lx;",
+                AccessFlags.PUBLIC.getValue() | AccessFlags.FINAL.getValue() | AccessFlags.SYNTHETIC.getValue(),
+                "Ljava/lang/Object;", Collections.singletonList("Ljava/lang/Runnable;"),
+                null, Collections.emptyList(), Collections.emptyList(), Collections.singletonList(runMethod));
+
+        String mapping = "androidx.UiLambda -> x:\n"
+                + "    8:11:void example.Secret.work():10:10 -> run\n"
+                + "    8:11:void run():0 -> run\n"
+                + "    12:15:void androidx.compose.Ui.tick():20:20 -> run\n"
+                + "    12:15:void run():0 -> run\n";
+        SimpleRules rules = new SimpleRules();
+        rules.parse(new StringReader("class example.Secret { work; }"));
+        ProguardMappingConfig filter = new ProguardMappingConfig(new BasicKeepConfig(),
+                new MappingReader(new ByteArrayInputStream(mapping.getBytes(StandardCharsets.UTF_8))), rules);
+
+        assertTrue(filter.acceptClass(synthClass));
+        assertTrue(filter.acceptMethod(runMethod));
+        List<int[]> pcRanges = filter.getInlineOnlyMatchedPcRanges(runMethod);
+        assertNotNull(pcRanges);
+        assertEquals(1, pcRanges.size());
+
+        Pair<List<? extends Method>, Method> split = SwitchCaseOutliner.tryOutline(
+                synthClass, runMethod, pcRanges, new ClassAnalyzer());
+        assertNotNull(split);
+        assertEquals(2, split.first.size());
+        Method shellRun = split.first.get(0);
+        Method shellHelper = split.first.get(1);
+        Method implHelper = split.second;
+
+        // Shell run() must remain non-native, keep Ui.tick(), strip Secret.work(), and call private native helper.
+        assertFalse(AccessFlags.NATIVE.isSet(shellRun.getAccessFlags()));
+        assertTrue(AccessFlags.NATIVE.isSet(shellHelper.getAccessFlags()));
+        assertTrue(AccessFlags.PRIVATE.isSet(shellHelper.getAccessFlags()));
+        assertEquals(shellHelper.getName(), implHelper.getName());
+
+        boolean shellCallsSecret = false, shellCallsUi = false, shellCallsHelper = false;
+        for (Instruction insn : shellRun.getImplementation().getInstructions()) {
+            if (insn instanceof com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) {
+                Object ref = ((com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) insn).getReference();
+                if (secretCall.equals(ref)) shellCallsSecret = true;
+                if (uiCall.equals(ref)) shellCallsUi = true;
+                if (ref instanceof com.android.tools.smali.dexlib2.iface.reference.MethodReference
+                        && shellHelper.getName().equals(((com.android.tools.smali.dexlib2.iface.reference.MethodReference) ref).getName())) {
+                    shellCallsHelper = true;
+                }
+            }
+        }
+        assertFalse("Protected bytecode must be stripped from shell DEX", shellCallsSecret);
+        assertTrue("Unprotected UI case must stay native in DEX", shellCallsUi);
+        assertTrue("Protected case must invoke private native helper", shellCallsHelper);
+
+        // Impl helper must contain ONLY Secret.work() and NOT Ui.tick().
+        boolean implCallsSecret = false, implCallsUi = false;
+        for (Instruction insn : implHelper.getImplementation().getInstructions()) {
+            if (insn instanceof com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) {
+                Object ref = ((com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction) insn).getReference();
+                if (secretCall.equals(ref)) implCallsSecret = true;
+                if (uiCall.equals(ref)) implCallsUi = true;
+            }
+        }
+        assertTrue("Protected case must be present in VMP impl", implCallsSecret);
+        assertFalse("Unprotected UI case must be stripped from VMP impl", implCallsUi);
+
+        // Fallback check: if DEX has LineNumber debug items, outliner must decline (return null).
+        MethodImplementationBuilder withLine = new MethodImplementationBuilder(2);
+        withLine.addLineNumber(10);
+        withLine.addInstruction(new BuilderInstruction22c(Opcode.IGET, 0, 1, idField));
+        withLine.addInstruction(new BuilderInstruction31t(Opcode.PACKED_SWITCH, 0, withLine.getLabel("sw")));
+        withLine.addLabel("case0");
+        withLine.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));
+        withLine.addLabel("case1");
+        withLine.addInstruction(new BuilderInstruction10x(Opcode.RETURN_VOID));
+        withLine.addLabel("sw");
+        withLine.addInstruction(new BuilderPackedSwitchPayload(0, Arrays.asList(withLine.getLabel("case0"), withLine.getLabel("case1"))));
+        ImmutableMethod withLineMethod = new ImmutableMethod("Lx;", "run", Collections.emptyList(), "V",
+                AccessFlags.PUBLIC.getValue(), Collections.emptySet(), Collections.emptySet(), withLine.getMethodImplementation());
+        assertNull(SwitchCaseOutliner.tryOutline(synthClass, withLineMethod, pcRanges, new ClassAnalyzer()));
     }
 
     private String report(ProguardMappingConfig filter) throws Exception {

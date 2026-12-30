@@ -4,9 +4,18 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <sys/mman.h>
 #include <zlib.h>
 
 namespace {
+uint8_t *allocLarge(size_t size) {
+    if (!size) return nullptr;
+    void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : static_cast<uint8_t *>(p);
+}
+void freeLarge(void *p, size_t size) {
+    if (p && size) munmap(p, size);
+}
 uint16_t u16(const uint8_t *p) { return uint16_t(p[0]) | uint16_t(p[1]) << 8; }
 uint32_t u32(const uint8_t *p) { return uint32_t(u16(p)) | uint32_t(u16(p + 2)) << 16; }
 bool read(int fd, uint64_t offset, void *buffer, size_t size) {
@@ -38,11 +47,11 @@ struct CentralReader {
         end = directoryEnd;
         bufStart = 0;
         bufLen = 0;
-        buf = static_cast<uint8_t *>(std::malloc(kCapacity));
+        buf = allocLarge(kCapacity);
         return buf != nullptr;
     }
     void destroy() {
-        std::free(buf);
+        freeLarge(buf, kCapacity);
         buf = nullptr;
         bufLen = 0;
     }
@@ -93,9 +102,9 @@ bool resolveZip64Directory(int fd, uint64_t eocdOffset, Directory *result) {
 bool directory(int fd, uint64_t size, Directory *result) {
     if (size < 22) return false;
     const size_t length = size < 65557 ? static_cast<size_t>(size) : 65557;
-    auto *tail = static_cast<uint8_t *>(std::malloc(length));
+    auto *tail = allocLarge(length);
     if (!tail) return false;
-    if (!read(fd, size - length, tail, length)) { std::free(tail); return false; }
+    if (!read(fd, size - length, tail, length)) { freeLarge(tail, length); return false; }
     unsigned found = 0;
     for (size_t i = length - 22;; --i) {
         const uint8_t *p = tail + i;
@@ -118,7 +127,7 @@ bool directory(int fd, uint64_t size, Directory *result) {
         }
         if (!i) break;
     }
-    std::free(tail);
+    freeLarge(tail, length);
     return found == 1 && result->count && result->size <= 64u * 1024 * 1024;
 }
 
@@ -246,12 +255,13 @@ bool verify(int fd, const Directory &directory, const NmmpArtifactEntry *entries
     const uint64_t end = directory.start + directory.size;
     CentralReader reader = {};
     if (!reader.init(fd, end)) return false;
-    auto *ioScratch = static_cast<uint8_t *>(std::malloc(kContentChunkBytes * 2u));
+    auto *ioScratch = allocLarge(kContentChunkBytes * 2u);
     if (!ioScratch) {
         reader.destroy();
         return false;
     }
     uint8_t *captured = nullptr;
+    size_t capturedSize = 0;
     uint64_t position = directory.start;
     bool ok = true;
     for (uint32_t i = 0; i < directory.count; ++i) {
@@ -336,22 +346,27 @@ bool verify(int fd, const Directory &directory, const NmmpArtifactEntry *entries
         uint8_t *copyTarget = directCopy;
         if (!copyTarget && capturedOut && index == captureIndex) {
             if (entry.size > 64u * 1024 * 1024) { ok = false; break; }
-            captured = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(entry.size)));
+            capturedSize = static_cast<size_t>(entry.size);
+            captured = allocLarge(capturedSize);
             if (!captured) { ok = false; break; }
             copyTarget = captured;
         }
         if (!content(fd, data, compressed, method, crc, entry, ioScratch, copyTarget)) { ok = false; break; }
         ++found;
     }
-    std::free(ioScratch);
+    freeLarge(ioScratch, kContentChunkBytes * 2u);
     reader.destroy();
     if (!ok || position != end || found != count || (capturedOut && captureIndex < count && !captured)) {
-        std::free(captured);
+        freeLarge(captured, capturedSize);
         return false;
     }
     if (capturedOut) *capturedOut = captured;
     return true;
 }
+}
+
+void nmmpFreeArtifactBuffer(void *data, size_t size) {
+    freeLarge(data, size);
 }
 
 bool nmmpVerifyArtifactApkCapture(int fd, const NmmpArtifactEntry *entries, size_t count,
@@ -369,12 +384,14 @@ bool nmmpVerifyArtifactApkCapture(int fd, const NmmpArtifactEntry *entries, size
     struct stat before = {}, after = {};
     Directory central = {};
     uint8_t *captured = nullptr;
+    const size_t capturedSize = (capturedImage && captureIndex < count)
+            ? static_cast<size_t>(entries[captureIndex].size) : 0;
     if (nmmpRawFstat(fd, &before) || !S_ISREG(before.st_mode) || before.st_size < 0
             || !directory(fd, static_cast<uint64_t>(before.st_size), &central)
             || !verify(fd, central, entries, count, true, captureIndex,
                        capturedImage ? &captured : nullptr, nullptr)
             || nmmpRawFstat(fd, &after)) {
-        std::free(captured);
+        freeLarge(captured, capturedSize);
         return false;
     }
     const bool stable = before.st_dev == after.st_dev && before.st_ino == after.st_ino
@@ -382,7 +399,7 @@ bool nmmpVerifyArtifactApkCapture(int fd, const NmmpArtifactEntry *entries, size
             && before.st_mtim.tv_sec == after.st_mtim.tv_sec && before.st_mtim.tv_nsec == after.st_mtim.tv_nsec
             && before.st_ctim.tv_sec == after.st_ctim.tv_sec && before.st_ctim.tv_nsec == after.st_ctim.tv_nsec;
     if (!stable) {
-        std::free(captured);
+        freeLarge(captured, capturedSize);
         return false;
     }
     if (capturedImage) *capturedImage = captured;
@@ -402,9 +419,10 @@ bool nmmpReadArtifactImage(int fd, const NmmpArtifactEntry *entry, uint8_t **ima
     Directory central = {};
     if (nmmpRawFstat(fd, &status) || !S_ISREG(status.st_mode) || status.st_size < 0
             || !directory(fd, static_cast<uint64_t>(status.st_size), &central)) return false;
-    auto *bytes = static_cast<uint8_t *>(std::malloc(static_cast<size_t>(entry->size)));
+    const size_t imageSize = static_cast<size_t>(entry->size);
+    auto *bytes = allocLarge(imageSize);
     if (!bytes) return false;
-    if (!verify(fd, central, entry, 1, false, 1, nullptr, bytes)) { std::free(bytes); return false; }
+    if (!verify(fd, central, entry, 1, false, 1, nullptr, bytes)) { freeLarge(bytes, imageSize); return false; }
     *image = bytes;
     return true;
 }

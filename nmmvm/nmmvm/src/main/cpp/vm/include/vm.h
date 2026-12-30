@@ -22,8 +22,13 @@ typedef struct {
     jfieldID fieldId;
 } vmField;
 
+#define VM_METHOD_FLAG_VALID        0x01u
+#define VM_METHOD_FLAG_STRING_CLASS 0x02u
+
 typedef struct {
     u2 classIdx;
+    u2 argWords;
+    u1 flags;
     const char *shorty;  //包含返回类型及参数类型,用于确定使用什么样的方法调用
     jmethodID methodId;
 } vmMethod;
@@ -71,6 +76,12 @@ typedef struct {
 
     // Optional for resolvers returning owned temporary type strings.
     void (*dvmReleaseTypeUtf)(const char *type);
+
+    // Optional fast-path: returns a permanent GlobalRef jclass without creating a local ref.
+    jclass (*dvmResolveClassBorrowed)(JNIEnv *env, u4 idx);
+
+    // Optional fast-path: returns 1 if idx is java/lang/String, 0 if not, -1 if unknown.
+    int (*dvmIsStringClass)(JNIEnv *env, u4 idx);
 
 } vmResolver;
 

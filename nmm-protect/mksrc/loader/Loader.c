@@ -38,6 +38,14 @@ static inline int nmmp_loader_munmap(void *addr, size_t len) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
     return (unsigned long)x0 >= (unsigned long)-4095L ? -1 : 0;
 }
+static inline int nmmp_loader_madvise(void *addr, size_t len, int advice) {
+    register long x0 __asm__("x0") = (long)addr;
+    register long x1 __asm__("x1") = (long)len;
+    register long x2 __asm__("x2") = advice;
+    register long x8 __asm__("x8") = __NR_madvise;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    return (unsigned long)x0 >= (unsigned long)-4095L ? -1 : 0;
+}
 #else
 static inline void *nmmp_loader_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
     return mmap(addr, len, prot, flags, fd, off);
@@ -47,6 +55,9 @@ static inline int nmmp_loader_mprotect(void *addr, size_t len, int prot) {
 }
 static inline int nmmp_loader_munmap(void *addr, size_t len) {
     return munmap(addr, len);
+}
+static inline int nmmp_loader_madvise(void *addr, size_t len, int advice) {
+    return madvise(addr, len, advice);
 }
 #endif
 
@@ -564,18 +575,20 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         !relocation_table(&c, c.dynamic.jmprel, c.dynamic.pltsz, NULL, NULL)) return -1;
     /* Reject duplicate relocation targets in linear space (1 bit per 8-byte slot). */
     const size_t target_bits = (size_t)((c.high - c.low) / 8 + 1);
-    uint8_t *targets = calloc((target_bits + 7) / 8, 1);
-    if (!targets) return -2;
+    const size_t targets_bytes = (target_bits + 7) / 8;
+    uint8_t *targets = nmmp_loader_mmap(NULL, targets_bytes, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (targets == MAP_FAILED) return -2;
     uint64_t ra[2] = {c.dynamic.rela, c.dynamic.jmprel}, rz[2] = {c.dynamic.relasz, c.dynamic.pltsz};
     for (unsigned t = 0; t < 2; ++t) for (uint64_t i = 0; i < rz[t]; i += 24) {
         const uint8_t *r = at(&c, ra[t] + i, 24);
         if (!nmmp_u32(r + 8)) continue;
         size_t index = (size_t)((nmmp_u64(r) - c.low) / 8);
         const uint8_t mask = (uint8_t)(1u << (index & 7u));
-        if (targets[index >> 3] & mask) { free(targets); return -1; }
+        if (targets[index >> 3] & mask) { nmmp_loader_munmap(targets, targets_bytes); return -1; }
         targets[index >> 3] |= mask;
     }
-    free(targets);
+    nmmp_loader_munmap(targets, targets_bytes);
     typedef struct {
         char expected_path[5][PATH_MAX];
         char verified_fname[5][PATH_MAX];
@@ -584,9 +597,17 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         int identity_ready[5];
     } DepIdentityCache;
     NmmpModule *m = calloc(1, sizeof(*m));
-    uintptr_t *resolved = calloc(c.nsym, sizeof(*resolved));
-    DepIdentityCache *dep_cache = calloc(1, sizeof(*dep_cache));
-    if (!m || !resolved || !dep_cache) { free(m); free(resolved); free(dep_cache); return -2; }
+    const size_t resolved_bytes = (size_t)c.nsym * sizeof(uintptr_t);
+    uintptr_t *resolved = nmmp_loader_mmap(NULL, resolved_bytes, PROT_READ | PROT_WRITE,
+                                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    DepIdentityCache *dep_cache = nmmp_loader_mmap(NULL, sizeof(DepIdentityCache), PROT_READ | PROT_WRITE,
+                                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!m || resolved == MAP_FAILED || dep_cache == MAP_FAILED) {
+        free(m);
+        if (resolved != MAP_FAILED) nmmp_loader_munmap(resolved, resolved_bytes);
+        if (dep_cache != MAP_FAILED) nmmp_loader_munmap(dep_cache, sizeof(DepIdentityCache));
+        return -2;
+    }
     m->size = (size_t)(c.high - c.low);
     void *mapping = nmmp_loader_mmap(NULL, m->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) goto failed;
@@ -685,7 +706,7 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         /* Unresolved weak S=0; addend checks are identical for all supported S+A relocations. */
         resolved[sym] = missing ? 0 : (uintptr_t)value;
     }
-    free(dep_cache);
+    nmmp_loader_munmap(dep_cache, sizeof(DepIdentityCache));
     dep_cache = NULL;
     if (!relocation_table(&c, c.dynamic.rela, c.dynamic.relasz, m, resolved) ||
         !relocation_table(&c, c.dynamic.jmprel, c.dynamic.pltsz, m, resolved)) goto failed;
@@ -704,6 +725,20 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
     /* Erase ELF dynamic metadata (PHDR/DYNAMIC/RELA/JMPREL/.dynsym/.dynstr/.hash/versions)
        in mapped non-executable pages before mprotect seals them PROT_READ. */
     wipe_mapped_elf_metadata(&c, m);
+    /* Reclaim completely zeroed read-only pages (such as wiped ELF metadata pages)
+       so they consume 0 Private Dirty RAM while still reading back as zeros. */
+    for (uint64_t addr = c.low; addr < c.high; addr += c.page) {
+        int flags = page_flags(&c, addr);
+        if ((flags & 7) != 4 || overlap(addr, c.page, c.relro_addr, c.relro_size)) continue;
+        const uint64_t *words = (const uint64_t *)(m->bias + addr);
+        const size_t nwords = c.page / sizeof(uint64_t);
+        uint64_t acc = 0;
+        for (size_t w = 0; w < nwords; ++w) {
+            acc |= words[w];
+            if (acc) break;
+        }
+        if (!acc) (void)nmmp_loader_madvise((void *)(m->bias + addr), c.page, MADV_DONTNEED);
+    }
     /* Apply final page protections (including RELRO), coalescing contiguous equal-prot runs. */
     for (uint64_t addr = c.low; addr < c.high;) {
         int flags = page_flags(&c, addr);
@@ -726,13 +761,13 @@ int nmmp_map_image(uint8_t *decoded, size_t size, NmmpModule **out) {
         }
         if (nmmp_loader_mprotect((void *)(m->bias + run_start), (size_t)(addr - run_start), run_prot)) goto failed;
     }
-    free(dep_cache);
-    free(resolved);
+    if (dep_cache) nmmp_loader_munmap(dep_cache, sizeof(DepIdentityCache));
+    nmmp_loader_munmap(resolved, resolved_bytes);
     *out = m;
     return 0;
 failed:
-    free(dep_cache);
-    free(resolved);
+    if (dep_cache) nmmp_loader_munmap(dep_cache, sizeof(DepIdentityCache));
+    nmmp_loader_munmap(resolved, resolved_bytes);
     nmmp_discard_image(m);
     return -3;
 }

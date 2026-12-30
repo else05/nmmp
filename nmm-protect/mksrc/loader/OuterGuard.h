@@ -161,7 +161,7 @@ static inline int nmmp_outer_check_maps(void) {
     memset(path, 0, sizeof(path));
     if (fd < 0) return 0;
 
-    char buf[4096];
+    char buf[16384];
     char line[1024];
     size_t line_len = 0;
     int overflow = 0;
@@ -170,17 +170,40 @@ static inline int nmmp_outer_check_maps(void) {
         long n = nmmp_outer_raw_read((int)fd, buf, sizeof(buf));
         if (n == -EINTR) continue;
         if (n <= 0) break;
-        for (long i = 0; i < n; ++i) {
-            if (buf[i] == '\n') {
-                if (!overflow && nmmp_outer_inspect_map_line(line, line_len) != 0) {
-                    detected = -1;
-                    break;
+        const char *cur = buf;
+        const char *end = buf + n;
+        while (cur < end) {
+            const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+            if (nl) {
+                const size_t seg = (size_t)(nl - cur);
+                if (!line_len && !overflow) {
+                    if (seg < sizeof(line) && nmmp_outer_inspect_map_line(cur, seg) != 0) {
+                        detected = -1;
+                        break;
+                    }
+                } else if (!overflow) {
+                    if (line_len + seg < sizeof(line)) {
+                        memcpy(line + line_len, cur, seg);
+                        if (nmmp_outer_inspect_map_line(line, line_len + seg) != 0) {
+                            detected = -1;
+                            break;
+                        }
+                    }
                 }
                 line_len = 0;
                 overflow = 0;
-            } else if (!overflow) {
-                if (line_len + 1 < sizeof(line)) line[line_len++] = buf[i];
-                else overflow = 1;
+                cur = nl + 1;
+            } else {
+                const size_t seg = (size_t)(end - cur);
+                if (!overflow) {
+                    if (line_len + seg < sizeof(line)) {
+                        memcpy(line + line_len, cur, seg);
+                        line_len += seg;
+                    } else {
+                        overflow = 1;
+                    }
+                }
+                break;
             }
         }
         if (detected) break;
@@ -223,7 +246,7 @@ static inline int nmmp_outer_check_tcp_line(const char *line, size_t len) {
 static inline int nmmp_outer_scan_tcp_file(const char *path) {
     long fd = nmmp_outer_raw_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    char buf[4096];
+    char buf[16384];
     char line[512];
     size_t line_len = 0;
     int overflow = 0;
@@ -232,17 +255,40 @@ static inline int nmmp_outer_scan_tcp_file(const char *path) {
         long n = nmmp_outer_raw_read((int)fd, buf, sizeof(buf));
         if (n == -EINTR) continue;
         if (n <= 0) break;
-        for (long i = 0; i < n; ++i) {
-            if (buf[i] == '\n') {
-                if (!overflow && nmmp_outer_check_tcp_line(line, line_len) != 0) {
-                    detected = -1;
-                    break;
+        const char *cur = buf;
+        const char *end = buf + n;
+        while (cur < end) {
+            const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+            if (nl) {
+                const size_t seg = (size_t)(nl - cur);
+                if (!line_len && !overflow) {
+                    if (seg < sizeof(line) && nmmp_outer_check_tcp_line(cur, seg) != 0) {
+                        detected = -1;
+                        break;
+                    }
+                } else if (!overflow) {
+                    if (line_len + seg < sizeof(line)) {
+                        memcpy(line + line_len, cur, seg);
+                        if (nmmp_outer_check_tcp_line(line, line_len + seg) != 0) {
+                            detected = -1;
+                            break;
+                        }
+                    }
                 }
                 line_len = 0;
                 overflow = 0;
-            } else if (!overflow) {
-                if (line_len + 1 < sizeof(line)) line[line_len++] = buf[i];
-                else overflow = 1;
+                cur = nl + 1;
+            } else {
+                const size_t seg = (size_t)(end - cur);
+                if (!overflow) {
+                    if (line_len + seg < sizeof(line)) {
+                        memcpy(line + line_len, cur, seg);
+                        line_len += seg;
+                    } else {
+                        overflow = 1;
+                    }
+                }
+                break;
             }
         }
         if (detected) break;

@@ -113,19 +113,9 @@ public class JniCodeGenerator {
         StringBuilder regFlagsAssign;
         if (useStack) {
             regsAssign = new StringBuilder(String.format(
-                    "    regptr_t regs[%d];\n", registerCount));
-            //直接赋值数组元素值为0,初始化寄存器及其状态,不调用memset
-            //好处是和后面赋值参数及参数类型时,编译器可以优化无用赋值
-
-            for (int i = 0; i < registerCount; i++) {
-                regsAssign.append(String.format("    regs[%d] = 0;\n", i));
-            }
+                    "    regptr_t regs[%d] = {0};\n", registerCount));
             regFlagsAssign = new StringBuilder(String.format(
-                    "    u1 reg_flags[%d];\n", registerCount));
-
-            for (int i = 0; i < registerCount; i++) {
-                regFlagsAssign.append(String.format("    reg_flags[%d] = 0;\n", i));
-            }
+                    "    u1 reg_flags[%d] = {0};\n", registerCount));
         } else {
             //一次同时分配寄存器及它的状态所需内存
             regsAssign = new StringBuilder(String.format(
@@ -197,8 +187,7 @@ public class JniCodeGenerator {
             writer.write("    bool nmmp_entry_allowed;\n"
                     + "    uint64_t nmmp_now = 0;\n"
                     + "    NMMP_CHECK_PROTECTION_ENTRIES_NOW(nmmp_entry_allowed, nmmp_now);\n"
-                    + "    if (!nmmp_entry_allowed) { nmmp_throw_internal(env); " + retStmt + " }\n"
-                    + "    if (!nmmp_require_ready_at(env, nmmp_now)) " + retStmt + "\n");
+                    + "    if (__builtin_expect(!nmmp_require_entry_ready(env, nmmp_entry_allowed, nmmp_now), 0)) " + retStmt + "\n");
         }
 
         writer.append(regsAssign);
@@ -292,9 +281,9 @@ public class JniCodeGenerator {
                         + "        if (error) { (*env)->ThrowNew(env, error, NULL); (*env)->DeleteLocalRef(env, error); }\n"
                         + "    }\n"
                         + "}\n"
-                        + "static bool nmmp_require_ready_at(JNIEnv *env, uint64_t nowNanos) {\n"
-                        + "    if (nmmp_vm_require_ready() && nmmpProtectionAllowCallAt(env, nowNanos)) return true;\n"
-                        + "    nmmp_vm_fail();\n"
+                        + "static bool nmmp_require_entry_ready(JNIEnv *env, bool entryAllowed, uint64_t nowNanos) {\n"
+                        + "    if (__builtin_expect(entryAllowed && nmmp_vm_require_ready() && nmmpProtectionAllowCallAt(env, nowNanos), 1)) return true;\n"
+                        + "    if (entryAllowed) nmmp_vm_fail();\n"
                         + "    nmmp_throw_internal(env);\n"
                         + "    return false;\n"
                         + "}\n"

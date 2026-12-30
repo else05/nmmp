@@ -2,6 +2,28 @@
 #include "vendor/monocypher/monocypher.h"
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#if defined(__ANDROID__) && defined(__aarch64__)
+#include <asm/unistd.h>
+#endif
+
+static void *nmmp_alloc_secret(size_t size) {
+    if (!size) return NULL;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    register long x0 __asm__("x0") = 0;
+    register long x1 __asm__("x1") = (long)size;
+    register long x2 __asm__("x2") = PROT_READ | PROT_WRITE;
+    register long x3 __asm__("x3") = MAP_PRIVATE | MAP_ANONYMOUS;
+    register long x4 __asm__("x4") = -1;
+    register long x5 __asm__("x5") = 0;
+    register long x8 __asm__("x8") = __NR_mmap;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory", "cc");
+    return (unsigned long)x0 >= (unsigned long)-4095L ? NULL : (void *)x0;
+#else
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+#endif
+}
 
 uint32_t nmmp_u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
@@ -12,9 +34,16 @@ uint64_t nmmp_u64(const uint8_t *p) {
 }
 
 void nmmp_free_secret(void *data, size_t size) {
-    if (data) {
+    if (data && size) {
         crypto_wipe(data, size);
-        free(data);
+#if defined(__ANDROID__) && defined(__aarch64__)
+        register long x0 __asm__("x0") = (long)data;
+        register long x1 __asm__("x1") = (long)size;
+        register long x8 __asm__("x8") = __NR_munmap;
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x8) : "memory", "cc");
+#else
+        munmap(data, size);
+#endif
     }
 }
 
@@ -81,7 +110,7 @@ int nmmp_open_payload(const uint8_t *p, size_t size, const uint8_t key[32],
     uint64_t cipher_size = nmmp_u64(p + 48), decoded_size = nmmp_u64(p + 56);
     if (!cipher_size || cipher_size > NMMP_LOADER_LIMIT || cipher_size != size - 96 ||
         decoded_size < 64 || decoded_size > NMMP_LOADER_LIMIT) return -1;
-    uint8_t *compressed = malloc((size_t)cipher_size);
+    uint8_t *compressed = nmmp_alloc_secret((size_t)cipher_size);
     if (!compressed) return -2;
     crypto_aead_ctx ctx;
     crypto_aead_init_ietf(&ctx, key, p + 64);
@@ -93,7 +122,7 @@ int nmmp_open_payload(const uint8_t *p, size_t size, const uint8_t key[32],
         return -3;
     }
     /* Neither the allocator for decoded data nor the decompressor sees unauthenticated bytes. */
-    uint8_t *decoded = malloc((size_t)decoded_size);
+    uint8_t *decoded = nmmp_alloc_secret((size_t)decoded_size);
     if (!decoded) {
         nmmp_free_secret(compressed, (size_t)cipher_size);
         return -2;

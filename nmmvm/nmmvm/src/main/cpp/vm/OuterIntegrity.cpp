@@ -179,7 +179,7 @@ bool nmmpPrepareOuterImageFromBuffer(const NmmpLoadedModule *outer, const NmmpLo
             && nmmpBuildOuterImportBaseline(image, size, outer,
                     libcImage, libcSize, libcModule, pending.imports, &pending.importCount)
             && (pending.importCount == 0 || nmmpVerifyImportSlots(pending.imports, pending.importCount) == NMMP_NATIVE_MATCH);
-    std::free(libcImage);
+    nmmpFreeSystemLibc(libcImage, libcSize);
     if (!valid) return false;
     void *memory = mmap(nullptr, sizeof(Baseline), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (memory == MAP_FAILED) return false;
@@ -212,7 +212,7 @@ bool nmmpPrepareOuterImageFromApk(int fd, const NmmpArtifactEntry *entries,
     uint8_t *image = nullptr;
     const bool ok = nmmpReadArtifactImage(fd, entries + index, &image)
             && nmmpPrepareOuterImageFromBuffer(&outerModule, &libcModule, image, static_cast<size_t>(entries[index].size));
-    std::free(image);
+    nmmpFreeArtifactBuffer(image, static_cast<size_t>(entries[index].size));
     return ok;
 }
 

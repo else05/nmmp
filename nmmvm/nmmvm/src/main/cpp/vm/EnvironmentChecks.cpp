@@ -96,13 +96,21 @@ NmmpCheckStatus nmmpCheckThreadNames() {
             }
             pos += entry->d_reclen;
             if (!threadId(entry->d_name)) continue;
-            const uint64_t now = milliseconds();
-            if (++count > 1024 || !now || now < started || now - started >= 20) {
+            if (++count > 1024) {
                 result = NMMP_CHECK_UNKNOWN;
                 break;
             }
+            if ((count & 3u) == 1u) {
+                const uint64_t now = milliseconds();
+                if (!now || now < started || now - started >= 20) {
+                    result = NMMP_CHECK_UNKNOWN;
+                    break;
+                }
+            }
             char path[32];
-            std::snprintf(path, sizeof(path), "%s/comm", entry->d_name);
+            const size_t tidLen = std::strlen(entry->d_name);
+            std::memcpy(path, entry->d_name, tidLen);
+            std::memcpy(path + tidLen, "/comm", 6);
             const long fdLong = nmmpRawOpenAt(dirFd, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
             if (fdLong < 0) {
                 const long err = -fdLong;
@@ -251,7 +259,7 @@ static NmmpCheckStatus scanProcNetTcpFile(const char *path, uint16_t port) {
                 ? NMMP_CHECK_NOT_APPLICABLE : NMMP_CHECK_UNKNOWN;
     }
 #endif
-    char buf[4096];
+    char buf[16384];
     char line[512];
     size_t lineLen = 0;
     bool overflow = false;
@@ -270,17 +278,38 @@ static NmmpCheckStatus scanProcNetTcpFile(const char *path, uint16_t port) {
         } while (n == -EINTR && ++eintr <= 64);
         if (n < 0) { readError = true; break; }
         if (n == 0) break;
-        for (long i = 0; i < n; ++i) {
-            if (buf[i] == '\n') {
-                if (!overflow && tcpLineMatchesListenPort(line, lineLen, port)) {
-                    matched = true;
-                    break;
+        const char *cur = buf;
+        const char *const end = buf + n;
+        while (cur < end) {
+            const char *nl = static_cast<const char *>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
+            if (nl) {
+                const size_t seg = static_cast<size_t>(nl - cur);
+                if (!lineLen && !overflow) {
+                    if (seg < sizeof(line) && tcpLineMatchesListenPort(cur, seg, port)) {
+                        matched = true;
+                        break;
+                    }
+                } else if (!overflow && lineLen + seg < sizeof(line)) {
+                    std::memcpy(line + lineLen, cur, seg);
+                    if (tcpLineMatchesListenPort(line, lineLen + seg, port)) {
+                        matched = true;
+                        break;
+                    }
                 }
                 lineLen = 0;
                 overflow = false;
-            } else if (!overflow) {
-                if (lineLen + 1 < sizeof(line)) line[lineLen++] = buf[i];
-                else overflow = true;
+                cur = nl + 1;
+            } else {
+                const size_t seg = static_cast<size_t>(end - cur);
+                if (!overflow) {
+                    if (lineLen + seg < sizeof(line)) {
+                        std::memcpy(line + lineLen, cur, seg);
+                        lineLen += seg;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                break;
             }
         }
         if (matched) break;
@@ -532,7 +561,14 @@ void nmmpStartProcMemWatcher(void (*onTamper)(void), volatile uint32_t *auxvFlag
     gMemWatchStopPipe[1] = stopPipe[1];
     gMemWatchCallback = onTamper;
     gMemWatchAuxvFlag = auxvFlag;
-    if (pthread_create(&gMemWatchThread, nullptr, procMemWatchLoop, nullptr) == 0) {
+    pthread_attr_t watchAttr;
+    int watchErr = pthread_attr_init(&watchAttr);
+    if (!watchErr) {
+        (void)pthread_attr_setstacksize(&watchAttr, 64u * 1024u);
+        watchErr = pthread_create(&gMemWatchThread, &watchAttr, procMemWatchLoop, nullptr);
+        pthread_attr_destroy(&watchAttr);
+    }
+    if (watchErr == 0) {
         gMemWatchRunning = true;
     } else {
         closeMemWatchFdsLocked();

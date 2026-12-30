@@ -12,8 +12,10 @@
 #include <android/api-level.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include <asm/unistd.h>
+#include <sys/mman.h>
 #endif
 
 extern const unsigned char nmmp_payload[];
@@ -103,6 +105,26 @@ static uint64_t outer_host_probe_2(void *ctx, uint64_t salt, uint64_t mix_val) {
 #endif
 }
 
+static void reclaim_payload_pages(const void *ptr, size_t size) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    long page = sysconf(_SC_PAGESIZE);
+    if (!ptr || page <= 0 || (page & (page - 1)) || size < (size_t)page * 2u) return;
+    const uintptr_t mask = (uintptr_t)page - 1u;
+    const uintptr_t start = ((uintptr_t)ptr + mask) & ~mask;
+    const uintptr_t end = ((uintptr_t)ptr + size) & ~mask;
+    if (end > start) {
+        register long x0 __asm__("x0") = (long)start;
+        register long x1 __asm__("x1") = (long)(end - start);
+        register long x2 __asm__("x2") = MADV_DONTNEED;
+        register long x8 __asm__("x8") = __NR_madvise;
+        __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory", "cc");
+    }
+#else
+    (void)ptr;
+    (void)size;
+#endif
+}
+
 static int initialize(void *opaque) {
     LoadArguments *args = opaque;
     int api = android_get_device_api_level();
@@ -142,6 +164,7 @@ static int initialize(void *opaque) {
     uint64_t unpacked = nanos();
 #endif
     if (error) goto failed;
+    reclaim_payload_pages(nmmp_payload, nmmp_payload_size);
     error = nmmp_map_image(decoded, decoded_size, &module);
     nmmp_free_secret(decoded, decoded_size);
     decoded = NULL;

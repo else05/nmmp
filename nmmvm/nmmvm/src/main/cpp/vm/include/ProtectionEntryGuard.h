@@ -48,15 +48,48 @@ typedef struct {
 typedef struct {
     const NmmpProtectionEntryBaseline *baseline;
     uint64_t completed;
+    uint64_t nsPerTickQ32;
     uint32_t ready, busy, failed;
 } NmmpProtectionEntryGuard;
 #ifdef __cplusplus
 extern "C" {
 #endif
 extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
+#if defined(__ANDROID__) && defined(__aarch64__)
+uint64_t nmmpMonotonicNanosHwSlow(void);
+#endif
 #ifdef __cplusplus
 }
 #endif
+
+static inline uint64_t nmmpMonotonicNanosFast(const NmmpProtectionEntryGuard *guard) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    const uint64_t mult = __atomic_load_n(&guard->nsPerTickQ32, __ATOMIC_RELAXED);
+    if (__builtin_expect(mult != 0, 1)) {
+        uint64_t cnt = 0;
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cnt));
+        const uint64_t ns = (uint64_t)(((unsigned __int128)cnt * mult) >> 32u);
+        return ns ? ns : UINT64_C(1);
+    }
+    return nmmpMonotonicNanosHwSlow();
+#else
+    (void)guard;
+    return nmmpMonotonicNanosHw();
+#endif
+}
+
+#if defined(__clang__)
+#define NMMP_NO_UNROLL _Pragma("clang loop unroll(disable)")
+#else
+#define NMMP_NO_UNROLL
+#endif
+
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define NMMP_ENTRY_GUARD_CLOCK_SLOW(guard_) nmmpMonotonicNanosHwSlow()
+#else
+#define NMMP_ENTRY_GUARD_CLOCK_SLOW(guard_) nmmpMonotonicNanosFast(guard_)
+#endif
+
 // Expanded in each VMP wrapper, not a callable checking function.
 // Concurrent losers proceed; confirmed failure is terminal.
 // Captures the monotonic timestamp into outNow so the wrapper can reuse it.
@@ -68,26 +101,28 @@ extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
     (allowed) = __atomic_load_n(&nmmpGuard->ready, __ATOMIC_ACQUIRE) \
             && nmmpBaseline \
             && !__atomic_load_n(&nmmpGuard->failed, __ATOMIC_ACQUIRE); \
-    if (allowed) { \
-        uint64_t nmmpNow = nmmpMonotonicNanosHw(); \
-        if (nmmpNow != 0) { \
+    if (__builtin_expect((allowed) != 0, 1)) { \
+        uint64_t nmmpNow = nmmpMonotonicNanosFast(nmmpGuard); \
+        if (__builtin_expect(nmmpNow != 0, 1)) { \
             uint64_t nmmpLast = __atomic_load_n(&nmmpGuard->completed, __ATOMIC_ACQUIRE); \
             uint32_t nmmpIdle = 0; \
-            if ((!nmmpLast || nmmpNow < nmmpLast || nmmpNow - nmmpLast >= UINT64_C(5000000000)) \
+            if (__builtin_expect(!nmmpLast || nmmpNow < nmmpLast || nmmpNow - nmmpLast >= UINT64_C(5000000000), 0) \
                     && __atomic_compare_exchange_n(&nmmpGuard->busy, &nmmpIdle, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { \
                 nmmpLast = __atomic_load_n(&nmmpGuard->completed, __ATOMIC_ACQUIRE); \
                 if (!nmmpLast || nmmpNow < nmmpLast || nmmpNow - nmmpLast >= UINT64_C(5000000000)) { \
                     unsigned nmmpChanged = 0; \
+                    NMMP_NO_UNROLL \
                     for (unsigned nmmpI = 0; nmmpI < NMMP_ENTRY_GUARD_COUNT; ++nmmpI) { \
                         const volatile uint8_t *nmmpCode = (const volatile uint8_t *)nmmpBaseline->addresses[nmmpI]; \
                         unsigned nmmpDifference = 0; \
+                        NMMP_NO_UNROLL \
                         for (unsigned nmmpB = 0; nmmpB < NMMP_ENTRY_GUARD_BYTES; ++nmmpB) \
                             nmmpDifference |= nmmpCode[nmmpB] ^ nmmpBaseline->expected[nmmpI][nmmpB]; \
                         nmmpChanged |= nmmpDifference; \
                         NMMP_CHECK_LOG("entry_guard point=%u status=%s", nmmpI, nmmpDifference ? "MODIFIED" : "PASS"); \
                     } \
                     if (nmmpChanged) __atomic_store_n(&nmmpGuard->failed, 1, __ATOMIC_RELEASE); \
-                    const uint64_t nmmpAfter = nmmpMonotonicNanosHw(); \
+                    const uint64_t nmmpAfter = NMMP_ENTRY_GUARD_CLOCK_SLOW(nmmpGuard); \
                     if (nmmpAfter != 0) nmmpNow = nmmpAfter; \
                     __atomic_store_n(&nmmpGuard->completed, nmmpNow, __ATOMIC_RELEASE); \
                 } \
@@ -95,7 +130,7 @@ extern NmmpProtectionEntryGuard nmmpProtectionEntryGuard;
             } \
             (outNow) = nmmpNow; \
         } else (allowed) = 0; \
-        if (__atomic_load_n(&nmmpGuard->failed, __ATOMIC_ACQUIRE)) (allowed) = 0; \
+        if (__builtin_expect(__atomic_load_n(&nmmpGuard->failed, __ATOMIC_ACQUIRE) != 0, 0)) (allowed) = 0; \
     } \
 } while (0)
 

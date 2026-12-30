@@ -85,11 +85,12 @@ public class ResolverCodeGenerator {
             constStringIds[i] = references.getStringItemIndex(constantStringPool.get(i));
         }
 
+        final String strIdxType = references.getStringPool().size() <= 0xFFFF ? "u2" : "u4";
         //
         writer.write(
                 "\n//字符串常量索引缓存,const-string指令索引被重写，直接根据索引得到字符串索引，然后创建jstring\n" +
                         "typedef struct {\n" +
-                        "    u4 idx;\n" +
+                        "    " + strIdxType + " idx;\n" +
                         "} ConstStringId;\n"
         );
 
@@ -181,6 +182,8 @@ public class ResolverCodeGenerator {
                 "}\n" +
                 "\n" +
                 "static jclass dvmResolveClass(JNIEnv *env, u4 idx);\n" +
+                "static jclass dvmResolveClassBorrowed(JNIEnv *env, u4 idx);\n" +
+                "static int dvmIsStringClass(JNIEnv *env, u4 idx);\n" +
                 "\n" +
                 "#define FIND_CLASS_BY_NAME(_className)                          \\\n" +
                 "    clazz = (*env)->FindClass(env, _className);                 \\\n" +
@@ -219,7 +222,7 @@ public class ResolverCodeGenerator {
                 "    if (!type) return NULL;\n" +
                 "    NMMP_TEMP_STRING name = nmmp_decode_string(env, fieldId.nameIdx);\n" +
                 "    if (!name) return NULL;\n" +
-                "    jclass clazz = dvmResolveClass(env, fieldId.classIdx);\n" +
+                "    jclass clazz = dvmResolveClassBorrowed(env, fieldId.classIdx);\n" +
                 "    if (!clazz) return NULL;\n" +
                 "\n" +
                 "    vmField candidate = {\n" +
@@ -233,13 +236,11 @@ public class ResolverCodeGenerator {
                 "        candidate.fieldId = (*env)->GetFieldID(env, clazz, name, type);\n" +
                 "    }\n" +
                 "    if (candidate.fieldId == NULL) {\n" +
-                "        (*env)->DeleteLocalRef(env, clazz);\n" +
                 "        if (!(*env)->ExceptionCheck(env)) {\n" +
                 "            vmThrowNoSuchFieldError(env, name);\n" +
                 "        }\n" +
                 "        return NULL;\n" +
                 "    }\n" +
-                "    (*env)->DeleteLocalRef(env, clazz);\n" +
                 "\n" +
                 "    pthread_mutex_lock(&gResolverPublishMutex);\n" +
                 "    if (!__atomic_load_n(&gFieldReady[idx], __ATOMIC_RELAXED)) {\n" +
@@ -268,14 +269,21 @@ public class ResolverCodeGenerator {
                 "    if (!sig) return NULL;\n" +
                 "    NMMP_TEMP_STRING shorty = nmmp_decode_string(env, methodId.shortyIdx);\n" +
                 "    if (!shorty) return NULL;\n" +
+                "    u2 argWords = isStatic ? 0u : 1u;\n" +
                 "    bool valid = *shorty && strchr(\"VZBCSIJFDL\", *shorty);\n" +
-                "    for (const char *s = shorty + (*shorty != 0); *s; ++s) if (!strchr(\"ZBCSIJFDL\", *s)) valid = false;\n" +
+                "    for (const char *s = shorty + (*shorty != 0); *s; ++s) {\n" +
+                "        if (!strchr(\"ZBCSIJFDL\", *s)) valid = false;\n" +
+                "        argWords += (*s == 'J' || *s == 'D') ? 2u : 1u;\n" +
+                "    }\n" +
                 "    if (!valid) { (*env)->ThrowNew(env, gVm.exInternalError, \"Invalid method shorty\"); return NULL; }\n" +
-                "    jclass clazz = dvmResolveClass(env, methodId.classIdx);\n" +
+                "    jclass clazz = dvmResolveClassBorrowed(env, methodId.classIdx);\n" +
                 "    if (!clazz) return NULL;\n" +
+                "    u1 mflags = VM_METHOD_FLAG_VALID | ((__atomic_load_n(&gClassReady[methodId.classIdx], __ATOMIC_ACQUIRE) & 2u) ? VM_METHOD_FLAG_STRING_CLASS : 0u);\n" +
                 "\n" +
                 "    vmMethod candidate = {\n" +
                 "            .classIdx = methodId.classIdx,\n" +
+                "            .argWords = argWords,\n" +
+                "            .flags = mflags,\n" +
                 "            .shorty = shorty,\n" +
                 "            .methodId = NULL\n" +
                 "    };\n" +
@@ -285,13 +293,11 @@ public class ResolverCodeGenerator {
                 "        candidate.methodId = (*env)->GetMethodID(env, clazz, name, sig);\n" +
                 "    }\n" +
                 "    if (candidate.methodId == NULL) {\n" +
-                "        (*env)->DeleteLocalRef(env, clazz);\n" +
                 "        if (!(*env)->ExceptionCheck(env)) {\n" +
                 "            vmThrowNoSuchMethodError(env, name);\n" +
                 "        }\n" +
                 "        return NULL;\n" +
                 "    }\n" +
-                "    (*env)->DeleteLocalRef(env, clazz);\n" +
                 "\n" +
                 "    pthread_mutex_lock(&gResolverPublishMutex);\n" +
                 "    if (!__atomic_load_n(&gMethodReady[idx], __ATOMIC_RELAXED)) {\n" +
@@ -372,14 +378,33 @@ public class ResolverCodeGenerator {
                 "    if (!clazz) return NULL;\n" +
                 "    jclass candidate = (jclass) (*env)->NewGlobalRef(env, clazz);\n" +
                 "    if (!candidate) { (*env)->DeleteLocalRef(env, clazz); return NULL; }\n" +
+                "    u1 readyFlags = 1u;\n" +
+                "    if (gVm.clsString != NULL && (*env)->IsSameObject != NULL && (*env)->IsSameObject(env, candidate, gVm.clsString)) {\n" +
+                "        readyFlags = 3u;\n" +
+                "    }\n" +
                 "    pthread_mutex_lock(&gResolverPublishMutex);\n" +
                 "    if (!__atomic_load_n(&gClassReady[idx], __ATOMIC_RELAXED)) {\n" +
                 "        gClasses[idx] = candidate; candidate = NULL;\n" +
-                "        __atomic_store_n(&gClassReady[idx], 1, __ATOMIC_RELEASE);\n" +
+                "        __atomic_store_n(&gClassReady[idx], readyFlags, __ATOMIC_RELEASE);\n" +
                 "    }\n" +
                 "    pthread_mutex_unlock(&gResolverPublishMutex);\n" +
                 "    if (candidate) (*env)->DeleteGlobalRef(env, candidate);\n" +
                 "    return clazz;\n" +
+                "}\n\n" +
+                "static jclass dvmResolveClassBorrowed(JNIEnv *env, u4 idx) {\n" +
+                "    NMMP_INDEX(idx, gClassIds);\n" +
+                "    if (__builtin_expect(__atomic_load_n(&gClassReady[idx], __ATOMIC_ACQUIRE) != 0, 1))\n" +
+                "        return gClasses[idx];\n" +
+                "    jclass local = dvmResolveClass(env, idx);\n" +
+                "    if (!local) return NULL;\n" +
+                "    (*env)->DeleteLocalRef(env, local);\n" +
+                "    return gClasses[idx];\n" +
+                "}\n\n" +
+                "static int dvmIsStringClass(JNIEnv *env, u4 idx) {\n" +
+                "    (void)env;\n" +
+                "    if ((u4)idx >= gClassIds_COUNT) return -1;\n" +
+                "    u1 state = __atomic_load_n(&gClassReady[idx], __ATOMIC_ACQUIRE);\n" +
+                "    return state ? ((state & 2u) ? 1 : 0) : -1;\n" +
                 "}\n\n");
 
         // Object descriptors need a temporary class name without 'L' and ';'.
@@ -417,19 +442,23 @@ public class ResolverCodeGenerator {
                         "        .dvmFindClass = dvmFindClass,\n" +
                         "        .dvmConstantString = dvmConstantString,\n" +
                         "        .dvmReleaseTypeUtf = vmStringRelease,\n" +
+                        "        .dvmResolveClassBorrowed = dvmResolveClassBorrowed,\n" +
+                        "        .dvmIsStringClass = dvmIsStringClass,\n" +
                         "};\n" +
                         "\n");
     }
 
     private void generateMethodPool(Writer writer) throws IOException {
         final References references = this.references;
+        final String strIdxType = references.getStringPool().size() <= 0xFFFF ? "u2" : "u4";
+        final String sigIdxType = references.getSignaturePool().size() <= 0xFFFF ? "u2" : "u4";
         writer.write(
                 "\n" +
                         "typedef struct {\n" +
                         "    u2 classIdx;\n" +
-                        "    u4 nameIdx;\n" +
-                        "    u4 shortyIdx;\n" +
-                        "    u4 sigIdx;\n" +
+                        "    " + strIdxType + " nameIdx;\n" +
+                        "    " + strIdxType + " shortyIdx;\n" +
+                        "    " + sigIdxType + " sigIdx;\n" +
                         "} MethodId;\n\n");
         final List<MethodReference> methodPool = references.getMethodPool();
         writer.write(String.format(
@@ -479,11 +508,12 @@ public class ResolverCodeGenerator {
 
     private void generateFieldPool(Writer writer) throws IOException {
         final References references = this.references;
+        final String strIdxType = references.getStringPool().size() <= 0xFFFF ? "u2" : "u4";
         writer.write(
                 "\n" +
                         "typedef struct {\n" +
+                        "    " + strIdxType + " nameIdx;\n" +
                         "    u2 classIdx;\n" +
-                        "    u4 nameIdx;\n" +
                         "    u2 typeIdx;\n" +
                         "} FieldId;\n\n");
         final List<FieldReference> fieldPool = references.getFieldPool();
@@ -577,10 +607,11 @@ public class ResolverCodeGenerator {
         writer.write("static pthread_once_t gStringPoolOnce = PTHREAD_ONCE_INIT;\n");
         writer.write("static bool gStringPoolReady;\n\n");
 
+        final String strOffType = plainBytes.length <= 0xFFFF ? "u2" : "u4";
         writer.write(
                 "\n" +
                         "typedef struct {\n" +
-                        "    u4 off;\n" +
+                        "    " + strOffType + " off;\n" +
                         "} StringId;\n");
 
         writer.write(String.format(
@@ -659,14 +690,14 @@ public class ResolverCodeGenerator {
     }
 
     private void generateTypePool(Writer writer) throws IOException {
-
+        final References references = this.references;
+        final String strIdxType = references.getStringPool().size() <= 0xFFFF ? "u2" : "u4";
         writer.write(
                 "\n" +
                         "typedef struct {\n" +
-                        "    u4 idx;\n" +
+                        "    " + strIdxType + " idx;\n" +
                         "} TypeId;\n");
 
-        final References references = this.references;
         writer.write(String.format(
                 "static const TypeId gTypeIds[%d] = {\n",
                 Math.max(1, references.getTypePool().size())));
@@ -680,14 +711,15 @@ public class ResolverCodeGenerator {
 
     //根据类型池,去掉L开头和;得到class name,其他则不变
     private void generateClassNamePool(Writer writer) throws IOException {
+        final References references = this.references;
+        final String strIdxType = references.getStringPool().size() <= 0xFFFF ? "u2" : "u4";
         writer.write(
                 "\n" +
                         "typedef struct {\n" +
-                        "    u4 idx;\n" +
+                        "    " + strIdxType + " idx;\n" +
                         "} ClassId;\n");
 
 
-        final References references = this.references;
         writer.write(String.format(
                 "static const ClassId gClassIds[%d] = {\n",
                 Math.max(1, references.getClassNamePool().size())));
@@ -706,12 +738,13 @@ public class ResolverCodeGenerator {
     }
 
     private void generateSignaturePool(Writer writer) throws IOException {
+        final References references = this.references;
+        final String strIdxType = references.getStringPool().size() <= 0xFFFF ? "u2" : "u4";
         writer.write(
                 "typedef struct {\n" +
-                        "    u4 idx;\n" +
+                        "    " + strIdxType + " idx;\n" +
                         "} SignatureId;\n");
 
-        final References references = this.references;
         writer.write(String.format(
                 "static const SignatureId gSignatureIds[%d] = {\n",
                 Math.max(1, references.getSignaturePool().size())));

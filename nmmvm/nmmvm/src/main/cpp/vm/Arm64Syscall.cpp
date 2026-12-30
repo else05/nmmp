@@ -118,61 +118,57 @@ static long rawSyscall6(long number,
 
 #endif
 
-static int inspectMapsLine(char *line,
+static int inspectMapsLine(const char *line,
                            size_t length,
+                           const char *prefix,
+                           size_t prefixSize,
+                           const char *suffix,
+                           size_t suffixSize,
                            const char *packageName,
+                           size_t packageSize,
                            char *path,
                            size_t pathSize,
                            bool *found) {
-    line[length] = '\0';
-    static const volatile uint8_t kDataAppPrefix[] = {
-            0x75,0x3e,0x3b,0x2e,0x3b,0x75,0x3b,0x2a,0x2a,0x75
-    };
-    static const volatile uint8_t kBaseApkSuffix[] = {
-            0x75,0x38,0x3b,0x29,0x3f,0x74,0x3b,0x2a,0x31
-    };
-    char prefix[sizeof(kDataAppPrefix) + 1];
-    char suffix[sizeof(kBaseApkSuffix) + 1];
-    for (size_t i = 0; i < sizeof(kDataAppPrefix); ++i) prefix[i] = static_cast<char>(kDataAppPrefix[i] ^ 0x5a);
-    prefix[sizeof(kDataAppPrefix)] = '\0';
-    for (size_t i = 0; i < sizeof(kBaseApkSuffix); ++i) suffix[i] = static_cast<char>(kBaseApkSuffix[i] ^ 0x5a);
-    suffix[sizeof(kBaseApkSuffix)] = '\0';
-    const char *candidate = std::strstr(line, prefix);
-    const size_t prefixSize = sizeof(kDataAppPrefix);
-    std::memset(prefix, 0, sizeof(prefix));
-    if (candidate == nullptr) {
-        std::memset(suffix, 0, sizeof(suffix));
-        return 0;
+    if (length < prefixSize + packageSize + 2u + suffixSize) return 0;
+    const char *const lineEnd = line + length;
+    const char *scan = line;
+    const char *candidate = nullptr;
+    while (static_cast<size_t>(lineEnd - scan) >= prefixSize) {
+        const char *hit = static_cast<const char *>(std::memchr(scan, prefix[0], static_cast<size_t>(lineEnd - scan)));
+        if (!hit || static_cast<size_t>(lineEnd - hit) < prefixSize) break;
+        if (std::memcmp(hit, prefix, prefixSize) == 0) {
+            candidate = hit;
+            break;
+        }
+        scan = hit + 1;
     }
-    if (candidate != line && candidate[-1] != ' ' && candidate[-1] != '\t') {
-        std::memset(suffix, 0, sizeof(suffix));
-        return 0;
-    }
+    if (candidate == nullptr) return 0;
+    if (candidate != line && candidate[-1] != ' ' && candidate[-1] != '\t') return 0;
 
-    const size_t packageSize = std::strlen(packageName);
     const char *directory = candidate + prefixSize;
-    if (std::strncmp(directory, packageName, packageSize) != 0
-        || directory[packageSize] != '-') {
-        std::memset(suffix, 0, sizeof(suffix));
+    if (static_cast<size_t>(lineEnd - directory) <= packageSize
+            || std::memcmp(directory, packageName, packageSize) != 0
+            || directory[packageSize] != '-') {
         return 0;
     }
-    const char *pathSuffix = std::strchr(directory + packageSize + 1, '/');
-    const bool suffixOk = pathSuffix != nullptr
-            && pathSuffix != directory + packageSize + 1
-            && std::strcmp(pathSuffix, suffix) == 0;
-    std::memset(suffix, 0, sizeof(suffix));
-    if (!suffixOk) {
+    const char *afterDash = directory + packageSize + 1;
+    const char *pathSuffix = static_cast<const char *>(
+            std::memchr(afterDash, '/', static_cast<size_t>(lineEnd - afterDash)));
+    if (pathSuffix == nullptr || pathSuffix == afterDash
+            || static_cast<size_t>(lineEnd - pathSuffix) != suffixSize
+            || std::memcmp(pathSuffix, suffix, suffixSize) != 0) {
         return 0;
     }
 
-    const size_t candidateSize = std::strlen(candidate);
+    const size_t candidateSize = static_cast<size_t>(lineEnd - candidate);
     if (candidateSize + 1 > pathSize) return -1;
     if (!*found) {
-        std::memcpy(path, candidate, candidateSize + 1);
+        std::memcpy(path, candidate, candidateSize);
+        path[candidateSize] = '\0';
         *found = true;
         return 1;
     }
-    return std::strcmp(path, candidate) == 0 ? 1 : -1;
+    return (std::strlen(path) == candidateSize && std::memcmp(path, candidate, candidateSize) == 0) ? 1 : -1;
 }
 
 }  // namespace
@@ -415,7 +411,21 @@ bool nmmpFindMappedBaseApk(const char *packageName, char *path, size_t pathSize)
     std::memset(mapsPath, 0, sizeof(mapsPath));
     if (descriptor < 0) return false;
 
-    char readBuffer[2048];
+    static const volatile uint8_t kDataAppPrefix[] = {
+            0x75,0x3e,0x3b,0x2e,0x3b,0x75,0x3b,0x2a,0x2a,0x75
+    };
+    static const volatile uint8_t kBaseApkSuffix[] = {
+            0x75,0x38,0x3b,0x29,0x3f,0x74,0x3b,0x2a,0x31
+    };
+    char prefix[sizeof(kDataAppPrefix) + 1];
+    char suffix[sizeof(kBaseApkSuffix) + 1];
+    for (size_t i = 0; i < sizeof(kDataAppPrefix); ++i) prefix[i] = static_cast<char>(kDataAppPrefix[i] ^ 0x5a);
+    prefix[sizeof(kDataAppPrefix)] = '\0';
+    for (size_t i = 0; i < sizeof(kBaseApkSuffix); ++i) suffix[i] = static_cast<char>(kBaseApkSuffix[i] ^ 0x5a);
+    suffix[sizeof(kBaseApkSuffix)] = '\0';
+    const size_t packageSize = std::strlen(packageName);
+
+    char readBuffer[16384];
     char line[8192];
     size_t lineSize = 0;
     bool discardLine = false;
@@ -432,32 +442,52 @@ bool nmmpFindMappedBaseApk(const char *packageName, char *path, size_t pathSize)
         }
         if (count == 0) break;
 
-        for (long i = 0; i < count; ++i) {
-            const char value = readBuffer[i];
-            if (value == '\n') {
-                if (!discardLine
-                    && inspectMapsLine(
-                            line, lineSize, packageName, path, pathSize, &found) < 0) {
-                    valid = false;
-                    break;
+        const char *cur = readBuffer;
+        const char *const end = readBuffer + count;
+        while (cur < end) {
+            const char *nl = static_cast<const char *>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
+            if (nl) {
+                const size_t seg = static_cast<size_t>(nl - cur);
+                if (!lineSize && !discardLine) {
+                    if (seg < sizeof(line) && inspectMapsLine(cur, seg, prefix, sizeof(kDataAppPrefix),
+                            suffix, sizeof(kBaseApkSuffix), packageName, packageSize, path, pathSize, &found) < 0) {
+                        valid = false;
+                        break;
+                    }
+                } else if (!discardLine && lineSize + seg < sizeof(line)) {
+                    std::memcpy(line + lineSize, cur, seg);
+                    if (inspectMapsLine(line, lineSize + seg, prefix, sizeof(kDataAppPrefix),
+                            suffix, sizeof(kBaseApkSuffix), packageName, packageSize, path, pathSize, &found) < 0) {
+                        valid = false;
+                        break;
+                    }
                 }
                 lineSize = 0;
                 discardLine = false;
-            } else if (!discardLine) {
-                if (lineSize + 1 < sizeof(line)) {
-                    line[lineSize++] = value;
-                } else {
-                    discardLine = true;
+                cur = nl + 1;
+            } else {
+                const size_t seg = static_cast<size_t>(end - cur);
+                if (!discardLine) {
+                    if (lineSize + seg < sizeof(line)) {
+                        std::memcpy(line + lineSize, cur, seg);
+                        lineSize += seg;
+                    } else {
+                        discardLine = true;
+                    }
                 }
+                break;
             }
         }
         if (!valid) break;
     }
 
     if (valid && lineSize != 0 && !discardLine
-        && inspectMapsLine(line, lineSize, packageName, path, pathSize, &found) < 0) {
+        && inspectMapsLine(line, lineSize, prefix, sizeof(kDataAppPrefix),
+                           suffix, sizeof(kBaseApkSuffix), packageName, packageSize, path, pathSize, &found) < 0) {
         valid = false;
     }
+    std::memset(prefix, 0, sizeof(prefix));
+    std::memset(suffix, 0, sizeof(suffix));
     nmmpRawClose(static_cast<int>(descriptor));
     return valid && found;
 }

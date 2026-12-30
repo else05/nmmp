@@ -5,6 +5,7 @@
 #include "PrivateLoaderState.h"
 #include "VmCodecConfig.h"
 #include <link.h>
+#include <sys/mman.h>
 #include <cstring>
 #include <cstdlib>
 
@@ -42,13 +43,19 @@ int collect(dl_phdr_info *info, size_t size, void *opaque) {
         return 1;
     }
     if (result->count == result->capacity) {
-        size_t nextCapacity = result->capacity ? result->capacity * 2 : 64;
+        size_t nextCapacity = result->capacity ? result->capacity * 2 : 128;
         if (nextCapacity > NMMP_MAX_LOADED_MODULES) nextCapacity = NMMP_MAX_LOADED_MODULES;
-        auto *grown = static_cast<NmmpLoadedModule *>(
-                std::realloc(result->modules, nextCapacity * sizeof(NmmpLoadedModule)));
-        if (!grown) {
+        const size_t newBytes = nextCapacity * sizeof(NmmpLoadedModule);
+        void *mem = mmap(nullptr, newBytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) {
             result->complete = false;
             return 1;
+        }
+        auto *grown = static_cast<NmmpLoadedModule *>(mem);
+        if (result->modules) {
+            std::memcpy(grown, result->modules, result->count * sizeof(NmmpLoadedModule));
+            munmap(result->modules, result->capacity * sizeof(NmmpLoadedModule));
         }
         result->modules = grown;
         result->capacity = nextCapacity;
@@ -117,16 +124,91 @@ const NmmpLoadedModule *findOuterModule(const NmmpLoadedModules *modules) {
     return outer;
 }
 
+struct ModuleSegmentRef {
+    uintptr_t start;
+    uintptr_t end;
+    uint32_t moduleIdx;
+};
+
+struct ModuleIndex {
+    ModuleSegmentRef *segments;
+    size_t count;
+    size_t mappedBytes;
+    bool valid;
+    bool disjoint;
+};
+
+int compareSegmentRef(const void *a, const void *b) {
+    const auto *x = static_cast<const ModuleSegmentRef *>(a);
+    const auto *y = static_cast<const ModuleSegmentRef *>(b);
+    if (x->start != y->start) return x->start < y->start ? -1 : 1;
+    if (x->end != y->end) return x->end < y->end ? -1 : 1;
+    return (x->moduleIdx > y->moduleIdx) - (x->moduleIdx < y->moduleIdx);
+}
+
+void buildModuleIndex(const NmmpLoadedModules *modules, ModuleIndex *index) {
+    *index = {nullptr, 0, 0, false, false};
+    if (!modules || !modules->complete || modules->count > NMMP_MAX_LOADED_MODULES
+            || (modules->count && !modules->modules)) return;
+    size_t total = 0;
+    for (size_t i = 0; i < modules->count; ++i) {
+        if (modules->modules[i].count > 16) return;
+        total += modules->modules[i].count;
+    }
+    index->valid = true;
+    if (!total) {
+        index->disjoint = true;
+        return;
+    }
+    const size_t bytes = total * sizeof(ModuleSegmentRef);
+    void *mem = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return;
+    auto *segs = static_cast<ModuleSegmentRef *>(mem);
+    size_t pos = 0;
+    for (size_t i = 0; i < modules->count; ++i) {
+        const auto &m = modules->modules[i];
+        for (size_t j = 0; j < m.count; ++j) {
+            segs[pos++] = {m.loads[j].start, m.loads[j].end, static_cast<uint32_t>(i)};
+        }
+    }
+    std::qsort(segs, pos, sizeof(ModuleSegmentRef), compareSegmentRef);
+    bool disjoint = true;
+    uintptr_t maxEnd = 0;
+    for (size_t i = 0; i < pos; ++i) {
+        if (i && segs[i].start < maxEnd) {
+            disjoint = false;
+            break;
+        }
+        if (segs[i].end > maxEnd) maxEnd = segs[i].end;
+    }
+    if (!disjoint) {
+        munmap(segs, bytes);
+        return;
+    }
+    index->segments = segs;
+    index->count = pos;
+    index->mappedBytes = bytes;
+    index->disjoint = true;
+}
+
+void freeModuleIndex(ModuleIndex *index) {
+    if (index && index->segments && index->mappedBytes) {
+        munmap(index->segments, index->mappedBytes);
+    }
+    if (index) *index = {nullptr, 0, 0, false, false};
+}
+
 NmmpAddressInfo inspectMapping(const NmmpMapsSnapshot *maps,
         const NmmpMapEntry *mapping, const NmmpLoadedModules *modules,
         const NmmpLoadedModule *outer, const NmmpImageSegment *privateSegments,
-        size_t privateCount, uintptr_t address) {
+        size_t privateCount, uintptr_t address, const ModuleIndex *modIndex = nullptr) {
     NmmpAddressInfo result = {NMMP_OWNER_UNKNOWN, 0, false, false, false};
     if (!mapping) return result;
     result.permissions = mapping->permissions;
     const char *name = nmmpMappingName(maps, mapping);
     if (!name) return result;
-    result.deleted = std::strstr(name, " (deleted)") != nullptr;
+    const size_t nameTotalLen = std::strlen(name);
+    result.deleted = nameTotalLen >= 10u && std::strstr(name, " (deleted)") != nullptr;
     result.memfd = prefix(name, "memfd:") || prefix(name, "/memfd:");
     static const volatile uint8_t kTmpDir[] = {
             0x75,0x3e,0x3b,0x2e,0x3b,0x75,0x36,0x35,0x39,0x3b,0x36,0x75,0x2e,0x37,0x2a,0x75
@@ -152,12 +234,26 @@ NmmpAddressInfo inspectMapping(const NmmpMapsSnapshot *maps,
         }
     }
     const NmmpLoadedModule *owner = nullptr;
-    for (size_t i = 0; i < modules->count; ++i) {
-        const auto &module = modules->modules[i];
-        if (module.count > 16) return result;
-        if (contains(module, address)) {
-            if (owner) return result; // Conflicting module observations.
-            owner = &module;
+    if (modIndex && modIndex->valid && modIndex->disjoint) {
+        size_t lo = 0, hi = modIndex->count;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            const auto &seg = modIndex->segments[mid];
+            if (address < seg.start) hi = mid;
+            else if (address >= seg.end) lo = mid + 1;
+            else {
+                owner = &modules->modules[seg.moduleIdx];
+                break;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < modules->count; ++i) {
+            const auto &module = modules->modules[i];
+            if (module.count > 16) return result;
+            if (contains(module, address)) {
+                if (owner) return result; // Conflicting module observations.
+                owner = &module;
+            }
         }
     }
     if (owner) {
@@ -243,7 +339,9 @@ void nmmpReadLoadedModules(NmmpLoadedModules *modules, uintptr_t outerAnchor) {
 
 void nmmpFreeLoadedModules(NmmpLoadedModules *modules) {
     if (!modules) return;
-    std::free(modules->modules);
+    if (modules->modules && modules->capacity) {
+        munmap(modules->modules, modules->capacity * sizeof(NmmpLoadedModule));
+    }
     modules->modules = nullptr;
     modules->count = 0;
     modules->capacity = 0;
@@ -280,10 +378,12 @@ NmmpCheckStatus nmmpCheckModuleOriginsWithModules(const NmmpMapsSnapshot *maps,
     }
     NmmpCheckStatus status = active->complete ? NMMP_CHECK_PASS : NMMP_CHECK_UNKNOWN;
     const NmmpLoadedModule *outer = active->complete ? findOuterModule(active) : nullptr;
+    ModuleIndex modIndex = {};
+    if (active->complete) buildModuleIndex(active, &modIndex);
     if (active->complete) for (size_t i = 0; i < maps->count; ++i) {
         const auto &entry = maps->entries[i];
         if (!(entry.permissions & NMMP_MAP_EXEC)) continue;
-        const auto source = inspectMapping(maps, &entry, active, outer, segments, count, entry.start);
+        const auto source = inspectMapping(maps, &entry, active, outer, segments, count, entry.start, &modIndex);
         if (source.owner == NMMP_OWNER_UNKNOWN && status == NMMP_CHECK_PASS) status = NMMP_CHECK_UNKNOWN;
         if (source.temporaryPath) { status = NMMP_CHECK_SIGNAL; break; }
         const char *name = nmmpMappingName(maps, &entry);
@@ -294,6 +394,7 @@ NmmpCheckStatus nmmpCheckModuleOriginsWithModules(const NmmpMapsSnapshot *maps,
             break;
         }
     }
+    freeModuleIndex(&modIndex);
     if (!modules) nmmpFreeLoadedModules(&localModules);
     return status;
 }

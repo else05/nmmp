@@ -5,52 +5,96 @@
 #include <fcntl.h>
 
 namespace {
-bool number(const char *&p, unsigned base, uint64_t limit, uint64_t *value) {
+inline bool parseHex(const char *&p, const char *end, uint64_t limit, uint64_t *value) {
     const char *first = p;
     uint64_t result = 0;
-    for (;;) {
+    const uint64_t maxBeforeShift = limit >> 4u;
+    while (p < end) {
         const unsigned c = static_cast<unsigned char>(*p);
-        const unsigned digit = c >= '0' && c <= '9' ? c - '0'
-                : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                : c >= 'A' && c <= 'F' ? c - 'A' + 10 : base;
-        if (digit >= base) break;
-        if (result > (limit - digit) / base) return false;
-        result = result * base + digit;
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'f') digit = c - 'a' + 10u;
+        else if (c >= 'A' && c <= 'F') digit = c - 'A' + 10u;
+        else break;
+        if (result > maxBeforeShift) return false;
+        result = (result << 4u) | digit;
         ++p;
     }
     *value = result;
     return p != first;
 }
-bool spaces(const char *&p) {
-    if (*p != ' ' && *p != '\t') return false;
-    do { ++p; } while (*p == ' ' || *p == '\t');
+inline bool parseDec(const char *&p, const char *end, uint64_t *value) {
+    const char *first = p;
+    uint64_t result = 0;
+    static constexpr uint64_t kMaxDiv10 = UINT64_MAX / 10u;
+    static constexpr uint64_t kMaxMod10 = UINT64_MAX % 10u;
+    while (p < end) {
+        const unsigned c = static_cast<unsigned char>(*p);
+        if (c < '0' || c > '9') break;
+        const unsigned digit = c - '0';
+        if (result > kMaxDiv10 || (result == kMaxDiv10 && digit > kMaxMod10)) return false;
+        result = result * 10u + digit;
+        ++p;
+    }
+    *value = result;
+    return p != first;
+}
+inline bool spaces(const char *&p, const char *end) {
+    if (p >= end || (*p != ' ' && *p != '\t')) return false;
+    do { ++p; } while (p < end && (*p == ' ' || *p == '\t'));
     return true;
 }
-NmmpMapsStatus append(NmmpMapsSnapshot *snapshot, const char *line) {
+NmmpMapsStatus append(NmmpMapsSnapshot *snapshot, const char *line, size_t lineLen,
+                      uint32_t *emptyNameOff, uint32_t *lastNameOff, size_t *lastNameLen) {
+    if (std::memchr(line, '\0', lineLen) != nullptr) return NMMP_MAPS_INVALID;
     if (snapshot->count == sizeof(snapshot->entries) / sizeof(snapshot->entries[0])) return NMMP_MAPS_LIMIT;
     const char *p = line;
-    uint64_t start, end, offset, major, minor, inode;
-    if (!number(p, 16, UINTPTR_MAX, &start) || *p++ != '-'
-            || !number(p, 16, UINTPTR_MAX, &end) || start >= end || !spaces(p)) return NMMP_MAPS_INVALID;
-    if (std::strlen(p) < 4 || (p[0] != 'r' && p[0] != '-') || (p[1] != 'w' && p[1] != '-')
+    const char *const end = line + lineLen;
+    uint64_t start, rangeEnd, offset, major, minor, inode;
+    if (!parseHex(p, end, UINTPTR_MAX, &start) || p >= end || *p++ != '-'
+            || !parseHex(p, end, UINTPTR_MAX, &rangeEnd) || start >= rangeEnd || !spaces(p, end)) {
+        return NMMP_MAPS_INVALID;
+    }
+    if (static_cast<size_t>(end - p) < 4u
+            || (p[0] != 'r' && p[0] != '-') || (p[1] != 'w' && p[1] != '-')
             || (p[2] != 'x' && p[2] != '-') || (p[3] != 'p' && p[3] != 's')) return NMMP_MAPS_INVALID;
     const uint32_t permissions = (p[0] == 'r' ? NMMP_MAP_READ : 0) | (p[1] == 'w' ? NMMP_MAP_WRITE : 0)
             | (p[2] == 'x' ? NMMP_MAP_EXEC : 0) | (p[3] == 'p' ? NMMP_MAP_PRIVATE : 0);
     p += 4;
-    if (!spaces(p) || !number(p, 16, UINT64_MAX, &offset) || !spaces(p)
-            || !number(p, 16, UINT32_MAX, &major) || *p++ != ':'
-            || !number(p, 16, UINT32_MAX, &minor) || !spaces(p)
-            || !number(p, 10, UINT64_MAX, &inode)) return NMMP_MAPS_INVALID;
-    if (*p && !spaces(p)) return NMMP_MAPS_INVALID;
+    if (!spaces(p, end) || !parseHex(p, end, UINT64_MAX, &offset) || !spaces(p, end)
+            || !parseHex(p, end, UINT32_MAX, &major) || p >= end || *p++ != ':'
+            || !parseHex(p, end, UINT32_MAX, &minor) || !spaces(p, end)
+            || !parseDec(p, end, &inode)) return NMMP_MAPS_INVALID;
+    if (p < end && !spaces(p, end)) return NMMP_MAPS_INVALID;
     if (snapshot->count && start < snapshot->entries[snapshot->count - 1].end) return NMMP_MAPS_INVALID;
-    const size_t length = std::strlen(p) + 1;
-    if (length > sizeof(snapshot->names) - snapshot->namesSize) return NMMP_MAPS_LIMIT;
+    const size_t nameLen = static_cast<size_t>(end - p);
+    uint32_t nameOffset;
+    if (nameLen == 0) {
+        if (*emptyNameOff != UINT32_MAX) {
+            nameOffset = *emptyNameOff;
+        } else {
+            if (1u > sizeof(snapshot->names) - snapshot->namesSize) return NMMP_MAPS_LIMIT;
+            nameOffset = static_cast<uint32_t>(snapshot->namesSize);
+            snapshot->names[snapshot->namesSize++] = '\0';
+            *emptyNameOff = nameOffset;
+        }
+    } else if (*lastNameLen == nameLen
+            && !std::memcmp(snapshot->names + *lastNameOff, p, nameLen)) {
+        nameOffset = *lastNameOff;
+    } else {
+        const size_t length = nameLen + 1u;
+        if (length > sizeof(snapshot->names) - snapshot->namesSize) return NMMP_MAPS_LIMIT;
+        nameOffset = static_cast<uint32_t>(snapshot->namesSize);
+        std::memcpy(snapshot->names + snapshot->namesSize, p, nameLen);
+        snapshot->names[snapshot->namesSize + nameLen] = '\0';
+        snapshot->namesSize += length;
+        *lastNameOff = nameOffset;
+        *lastNameLen = nameLen;
+    }
     NmmpMapEntry &entry = snapshot->entries[snapshot->count++];
-    entry = {static_cast<uintptr_t>(start), static_cast<uintptr_t>(end), offset, inode,
+    entry = {static_cast<uintptr_t>(start), static_cast<uintptr_t>(rangeEnd), offset, inode,
              static_cast<uint32_t>(major), static_cast<uint32_t>(minor), permissions,
-             static_cast<uint32_t>(snapshot->namesSize)};
-    std::memcpy(snapshot->names + snapshot->namesSize, p, length);
-    snapshot->namesSize += length;
+             nameOffset};
     return NMMP_MAPS_COMPLETE;
 }
 long readFd(void *context, void *buffer, size_t size) {
@@ -63,9 +107,12 @@ void nmmpParseMaps(NmmpMapsSnapshot *snapshot, NmmpMapsRead read, void *context)
     snapshot->count = snapshot->namesSize = 0;
     snapshot->status = NMMP_MAPS_INVALID;
     if (!read) return;
-    char buffer[4096], line[4096];
+    char buffer[16384], line[4096];
     size_t used = 0, total = 0;
     unsigned interruptions = 0;
+    uint32_t emptyNameOff = UINT32_MAX;
+    uint32_t lastNameOff = 0;
+    size_t lastNameLen = 0;
     for (;;) {
         const long count = read(context, buffer, sizeof(buffer));
         if (count == -EINTR && ++interruptions <= 64) continue;
@@ -81,16 +128,38 @@ void nmmpParseMaps(NmmpMapsSnapshot *snapshot, NmmpMapsRead read, void *context)
         }
         total += static_cast<size_t>(count);
         if (total > 2U * 1024U * 1024U) { snapshot->status = NMMP_MAPS_LIMIT; return; }
-        for (long i = 0; i < count; ++i) {
-            if (buffer[i] == '\n') {
-                line[used] = 0;
-                snapshot->status = append(snapshot, line);
+        const char *cur = buffer;
+        const char *const end = buffer + count;
+        while (cur < end) {
+            const char *nl = static_cast<const char *>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
+            if (nl) {
+                const size_t seg = static_cast<size_t>(nl - cur);
+                if (used == 0) {
+                    if (seg >= sizeof(line)) {
+                        if (std::memchr(cur, '\0', seg) != nullptr) { snapshot->status = NMMP_MAPS_INVALID; return; }
+                        snapshot->status = NMMP_MAPS_LIMIT;
+                        return;
+                    }
+                    snapshot->status = append(snapshot, cur, seg, &emptyNameOff, &lastNameOff, &lastNameLen);
+                } else {
+                    if (seg > sizeof(line) - 1u - used) {
+                        if (std::memchr(cur, '\0', seg) != nullptr) { snapshot->status = NMMP_MAPS_INVALID; return; }
+                        snapshot->status = NMMP_MAPS_LIMIT;
+                        return;
+                    }
+                    if (seg) std::memcpy(line + used, cur, seg);
+                    snapshot->status = append(snapshot, line, used + seg, &emptyNameOff, &lastNameOff, &lastNameLen);
+                    used = 0;
+                }
                 if (snapshot->status != NMMP_MAPS_COMPLETE) return;
-                used = 0;
+                cur = nl + 1;
             } else {
-                if (!buffer[i]) { snapshot->status = NMMP_MAPS_INVALID; return; }
-                if (used == sizeof(line) - 1) { snapshot->status = NMMP_MAPS_LIMIT; return; }
-                line[used++] = buffer[i];
+                const size_t seg = static_cast<size_t>(end - cur);
+                if (std::memchr(cur, '\0', seg) != nullptr) { snapshot->status = NMMP_MAPS_INVALID; return; }
+                if (seg > sizeof(line) - 1u - used) { snapshot->status = NMMP_MAPS_LIMIT; return; }
+                std::memcpy(line + used, cur, seg);
+                used += seg;
+                break;
             }
         }
     }

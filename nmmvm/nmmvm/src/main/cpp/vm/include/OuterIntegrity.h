@@ -12,6 +12,7 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
         const uint8_t *libcImage, size_t libcSize, const NmmpLoadedModule *libcModule,
         NmmpImportSlot *slots, size_t *count);
 bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t *size);
+void nmmpFreeSystemLibc(uint8_t *image, size_t size);
 bool nmmpLocateOuterEntry(const NmmpArtifactEntry *entries, size_t count, uintptr_t anchor,
         size_t *entryIndex, NmmpLoadedModule *outerModule, NmmpLoadedModule *libcModule);
 bool nmmpPrepareOuterImageFromBuffer(const NmmpLoadedModule *outer, const NmmpLoadedModule *libcModule,

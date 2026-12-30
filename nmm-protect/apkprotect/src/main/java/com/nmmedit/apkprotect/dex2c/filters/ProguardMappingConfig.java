@@ -31,6 +31,7 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
     private final List<MethodMapping> methodMappings = new ArrayList<>();
     private final Map<MethodReference, String> residualSignatures = Maps.newHashMap();
     private final HashMultimap<MethodReference, MethodReference> newMethodRefMap = HashMultimap.create();
+    private final Map<MethodReference, List<MappedInlineRange>> newMethodInlineRanges = Maps.newHashMap();
     private final Map<MethodReference, MethodReference> newMethodResidualRefMap = Maps.newHashMap();
     private final HashMultimap<MethodReference, MethodReference> convertedInlineMatches = HashMultimap.create();
     private final Set<MethodReference> convertedInlineSourceMethods = Sets.newHashSet();
@@ -137,6 +138,13 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
                 residualArgs,
                 newRetType);
         newMethodRefMap.put(newMethodRef, oldMethodRef);
+        newMethodInlineRanges.computeIfAbsent(newMethodRef, k -> new ArrayList<>())
+                .add(new MappedInlineRange(
+                        oldMethodRef,
+                        originalMethod.newFirstLineNumber,
+                        originalMethod.newLastLineNumber,
+                        originalMethod.hasNewLineRange(),
+                        residualMethod == originalMethod));
         if (residualMethod == originalMethod) {
             newMethodResidualRefMap.put(newMethodRef, oldMethodRef);
         }
@@ -206,6 +214,44 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
 
         return matchesOriginal(new ImmutableMethodReference(oldType, method.getName(),
                 method.getParameterTypes(), method.getReturnType()));
+    }
+
+    /**
+     * If method was matched ONLY via R8 inlined/merged source methods (not directly by its
+     * residual class/method) and every matched source mapping carries a non-empty PC range,
+     * returns those [firstPc, lastPc] ranges. Otherwise returns null.
+     */
+    public List<int[]> getInlineOnlyMatchedPcRanges(Method method) {
+        if (simpleRules == null || method == null) {
+            return null;
+        }
+        final String oldType = getOriginClassType(method.getDefiningClass());
+        if (oldType == null) {
+            return null;
+        }
+        if (matchesOriginal(new ImmutableMethodReference(oldType, method.getName(),
+                method.getParameterTypes(), method.getReturnType()))) {
+            return null;
+        }
+        final MethodReference residualOriginal = newMethodResidualRefMap.get(method);
+        if (residualOriginal != null && matchesOriginal(residualOriginal)) {
+            return null;
+        }
+        final List<MappedInlineRange> entries = newMethodInlineRanges.get(method);
+        if (entries == null || entries.isEmpty()) {
+            return null;
+        }
+        final List<int[]> matchedRanges = new ArrayList<>();
+        for (MappedInlineRange entry : entries) {
+            if (!matchesOriginal(entry.originalRef)) {
+                continue;
+            }
+            if (entry.isResidualSelf || !entry.hasRange) {
+                return null;
+            }
+            matchedRanges.add(new int[]{entry.firstPc, entry.lastPc});
+        }
+        return matchedRanges.isEmpty() ? null : matchedRanges;
     }
 
     @Override
@@ -402,6 +448,26 @@ public class ProguardMappingConfig implements ClassAndMethodFilter, MappingProce
 
         private boolean hasNewLineRange() {
             return newFirstLineNumber != 0 || newLastLineNumber != 0;
+        }
+    }
+
+    private static final class MappedInlineRange {
+        private final MethodReference originalRef;
+        private final int firstPc;
+        private final int lastPc;
+        private final boolean hasRange;
+        private final boolean isResidualSelf;
+
+        private MappedInlineRange(MethodReference originalRef,
+                                  int firstPc,
+                                  int lastPc,
+                                  boolean hasRange,
+                                  boolean isResidualSelf) {
+            this.originalRef = originalRef;
+            this.firstPc = firstPc;
+            this.lastPc = lastPc;
+            this.hasRange = hasRange;
+            this.isResidualSelf = isResidualSelf;
         }
     }
 

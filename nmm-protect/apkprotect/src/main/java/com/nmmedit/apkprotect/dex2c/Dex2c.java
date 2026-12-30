@@ -20,6 +20,7 @@ import com.nmmedit.apkprotect.dex2c.converter.structs.MethodConverter;
 import com.nmmedit.apkprotect.dex2c.converter.structs.MyClassDef;
 import com.nmmedit.apkprotect.dex2c.converter.structs.RegisterNativesCallerClassDef;
 import com.nmmedit.apkprotect.dex2c.converter.structs.RegisterNativesUtilClassDef;
+import com.nmmedit.apkprotect.dex2c.converter.structs.SwitchCaseOutliner;
 import com.nmmedit.apkprotect.dex2c.converter.structs.ApplicationInitClassDef;
 import com.nmmedit.apkprotect.dex2c.filters.ClassAndMethodFilter;
 import com.nmmedit.apkprotect.dex2c.filters.MethodConversionReporter;
@@ -287,7 +288,17 @@ public class Dex2c {
                         // 感觉很少会发生,默认就把这个判断注释掉了,谁需要再去掉注释
 //                            && !classAnalyzer.hasCallJnaMethod(method)
                     ) {
-                        final Pair<List<? extends Method>, Method> pair = methodConverter.convert(method);
+                        Pair<List<? extends Method>, Method> pair = null;
+                        if (filter instanceof ProguardMappingConfig) {
+                            final List<int[]> inlinePcRanges =
+                                    ((ProguardMappingConfig) filter).getInlineOnlyMatchedPcRanges(method);
+                            if (inlinePcRanges != null) {
+                                pair = SwitchCaseOutliner.tryOutline(classDef, method, inlinePcRanges, classAnalyzer);
+                            }
+                        }
+                        if (pair == null) {
+                            pair = methodConverter.convert(method);
+                        }
                         // 转换后可能出现变为多个方法
                         addMethods(shellDirectMethods, shellVirtualMethods, pair.first);
 

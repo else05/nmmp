@@ -121,9 +121,13 @@ int dvmFindCatchBlockReader(JNIEnv *env, const vmResolver *resolver, uint32_t re
         for (uint64_t i = 0; i < typed; ++i) {
             uint32_t type = r.uleb(cursor), address = r.uleb(cursor);
             if (r.failed() || !r.target(address)) return -1;
-            ScopedLocalRef<jclass> clazz(env, resolver->dvmResolveClass(env, type));
-            if (!clazz.get()) { env->ExceptionClear(); continue; }
-            bool match = env->IsInstanceOf(exception, clazz.get());
+            jclass borrowed = resolver->dvmResolveClassBorrowed
+                    ? resolver->dvmResolveClassBorrowed(env, type) : nullptr;
+            jclass owned = borrowed ? nullptr : resolver->dvmResolveClass(env, type);
+            jclass clazz = borrowed ? borrowed : owned;
+            if (!clazz) { env->ExceptionClear(); continue; }
+            bool match = env->IsInstanceOf(exception, clazz);
+            if (owned) env->DeleteLocalRef(owned);
             if (env->ExceptionCheck()) { env->ExceptionClear(); continue; }
             if (match) return int(address);
         }

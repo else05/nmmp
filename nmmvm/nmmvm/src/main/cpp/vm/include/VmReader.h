@@ -21,16 +21,36 @@ public:
     VmReader(const VmReader &) = delete;
     VmReader &operator=(const VmReader &) = delete;
     ~VmReader() {
-        for (unsigned domain = 0; domain < CACHE_DOMAIN_COUNT; ++domain) {
-            uint16_t valid = cacheValid_[domain];
+        if (fetchValid_) {
+            uint64_t valid = fetchValid_;
+            volatile uint64_t *wipe = fetchCache_;
+            while (valid) {
+                const unsigned slot = static_cast<unsigned>(__builtin_ctzll(valid));
+                wipe[slot] = 0;
+                valid &= valid - 1u;
+            }
+            fetchValid_ = 0;
+        }
+        if (opValid_) {
+            uint64_t valid = opValid_;
+            volatile uint64_t *wipe = opCache_;
+            while (valid) {
+                const unsigned slot = static_cast<unsigned>(__builtin_ctzll(valid));
+                wipe[slot] = 0;
+                valid &= valid - 1u;
+            }
+            opValid_ = 0;
+        }
+        for (unsigned d = 0; d < SMALL_DOMAIN_COUNT; ++d) {
+            uint8_t valid = smallValid_[d];
             if (!valid) continue;
-            volatile uint64_t *wipe = cache_[domain];
+            volatile uint64_t *wipe = smallCache_[d];
             while (valid) {
                 const unsigned slot = static_cast<unsigned>(__builtin_ctz(valid));
                 wipe[slot] = 0;
-                valid &= static_cast<uint16_t>(valid - 1);
+                valid = static_cast<uint8_t>(valid & (valid - 1u));
             }
-            cacheValid_[domain] = 0;
+            smallValid_[d] = 0;
         }
         volatile uint64_t *seed = &seed_; *seed = 0;
     }
@@ -40,16 +60,21 @@ public:
     uint32_t codeUnits() const { return codeBytes_ / 2; }
     uint32_t triesBytes() const { return triesBytes_; }
     bool range(uint64_t offset, uint64_t size, uint64_t length) {
-        if (offset > length || size > length - offset) { fail(); return false; }
+        if (__builtin_expect(offset > length || size > length - offset, 0)) { fail(); return false; }
         return true;
     }
     bool target(int64_t pc) {
-        if (pc < 0 || uint64_t(pc) >= codeUnits()) { fail(); return false; }
+        if (__builtin_expect(pc < 0 || uint64_t(pc) >= codeUnits(), 0)) { fail(); return false; }
         return true;
     }
-    bool fetchAt(int64_t pc, uint16_t *out) {
-        if (pc < 0 || uint64_t(pc) >= codeUnits() || !code_) { fail(); return false; }
-        const uint16_t result = wordChecked(uint32_t(pc), NMMP_READER_FETCH);
+    __attribute__((noinline)) bool fetchAt(int64_t pc, uint16_t *out) {
+        if (__builtin_expect(pc < 0 || uint64_t(pc) >= codeUnits() || !code_, 0)) { fail(); return false; }
+        const uint32_t pos = uint32_t(pc) * 2u;
+        uint16_t result = uint16_t(code_[pos]) | (uint16_t(code_[pos + 1u]) << 8u);
+        if (__builtin_expect(encoded_, 1)) {
+            const uint64_t ks = fetchKeyBlock(pos);
+            result ^= uint16_t(ks >> ((pos & 7u) * 8u));
+        }
         *out = row_ ? uint16_t((result & 0xff00u) | row_[result & 255u]) : result;
         return true;
     }
@@ -57,12 +82,16 @@ public:
         uint16_t result = 0;
         return fetchAt(pc, &result) ? result : 0;
     }
-    uint16_t operand(uint32_t pc, uint32_t delta) {
-        if (!delta || delta > 4 || uint64_t(pc) + delta >= codeUnits() || !code_) { fail(); return 0; }
-        return wordChecked(pc + delta, NMMP_READER_OPERAND);
+    __attribute__((noinline)) uint16_t operand(uint32_t pc, uint32_t delta) {
+        if (__builtin_expect(!delta || delta > 4 || uint64_t(pc) + delta >= codeUnits() || !code_, 0)) { fail(); return 0; }
+        const uint32_t pos = (pc + delta) * 2u;
+        const uint16_t raw = uint16_t(code_[pos]) | (uint16_t(code_[pos + 1u]) << 8u);
+        if (__builtin_expect(!encoded_, 0)) return raw;
+        const uint64_t ks = operandKeyBlock(pos);
+        return raw ^ uint16_t(ks >> ((pos & 7u) * 8u));
     }
     uint16_t wideOperand(uint32_t pc, uint32_t delta) {
-        if (!delta || delta > 4 || uint64_t(pc) + delta >= codeUnits() || !code_) { fail(); return 0; }
+        if (__builtin_expect(!delta || delta > 4 || uint64_t(pc) + delta >= codeUnits() || !code_, 0)) { fail(); return 0; }
         return wordChecked(pc + delta, NMMP_READER_WIDE);
     }
     uint16_t payload16(int64_t pc) {
@@ -118,7 +147,10 @@ public:
 
 private:
     static const unsigned CACHE_DOMAIN_COUNT = NMMP_READER_TRIES;
-    static const unsigned CACHE_SLOTS = 16;
+    static const unsigned FETCH_SLOTS = 64;
+    static const unsigned OP_SLOTS = 64;
+    static const unsigned SMALL_SLOTS = 8;
+    static const unsigned SMALL_DOMAIN_COUNT = 3; // WIDE, PAYLOAD, TRIES
 
     static uint64_t rotl64(uint64_t x, unsigned r) {
         return (x << r) | (x >> (64u - r));
@@ -126,31 +158,35 @@ private:
     static uint32_t rotl32(uint32_t x, unsigned r) {
         return (x << r) | (x >> (32u - r));
     }
+    static inline uint64_t fetchBlockCompute(uint64_t seed, uint32_t block) {
+        // Twisted rotate-multiply mix (distinct from textbook SplitMix64).
+        uint64_t x = seed ^ (uint64_t(block) * UINT64_C(0x9fb21c651e98df25))
+                ^ UINT64_C(0x2545f4914f6cdd1d);
+        x ^= rotl64(x, 49u) ^ rotl64(x, 24u);
+        x *= UINT64_C(0x9fb21c651e98df25);
+        x ^= x >> 28u;
+        x *= UINT64_C(0x9fb21c651e98df25);
+        return x ^ (x >> 28u);
+    }
+    static inline uint64_t operandBlockCompute(uint64_t seed, uint32_t block) {
+        // 3-round 32-bit ARX quarter-mix (zero 64-bit multiplies).
+        uint32_t a = uint32_t(seed) ^ block ^ UINT32_C(0x61707865);
+        uint32_t b = uint32_t(seed >> 32u) ^ (block * UINT32_C(0x9e3779b1))
+                ^ UINT32_C(0x3320646e);
+        for (unsigned r = 0; r < 3u; ++r) {
+            a += b; b = rotl32(b ^ a, 16u);
+            b += a ^ UINT32_C(0x79622d32); a = rotl32(a ^ b, 12u);
+            a += b; b = rotl32(b ^ a, 8u);
+            b += a ^ UINT32_C(0x6b206574); a = rotl32(a ^ b, 7u);
+        }
+        return uint64_t(a) | (uint64_t(b) << 32u);
+    }
     static uint64_t readerKeyBlock(uint64_t seed, uint32_t domain, uint32_t block) {
         switch (domain) {
-            case NMMP_READER_FETCH: {
-                // Twisted rotate-multiply mix (distinct from textbook SplitMix64).
-                uint64_t x = seed ^ (uint64_t(block) * UINT64_C(0x9fb21c651e98df25))
-                        ^ UINT64_C(0x2545f4914f6cdd1d);
-                x ^= rotl64(x, 49u) ^ rotl64(x, 24u);
-                x *= UINT64_C(0x9fb21c651e98df25);
-                x ^= x >> 28u;
-                x *= UINT64_C(0x9fb21c651e98df25);
-                return x ^ (x >> 28u);
-            }
-            case NMMP_READER_OPERAND: {
-                // 3-round 32-bit ARX quarter-mix (zero 64-bit multiplies).
-                uint32_t a = uint32_t(seed) ^ block ^ UINT32_C(0x61707865);
-                uint32_t b = uint32_t(seed >> 32u) ^ (block * UINT32_C(0x9e3779b1))
-                        ^ UINT32_C(0x3320646e);
-                for (unsigned r = 0; r < 3u; ++r) {
-                    a += b; b = rotl32(b ^ a, 16u);
-                    b += a ^ UINT32_C(0x79622d32); a = rotl32(a ^ b, 12u);
-                    a += b; b = rotl32(b ^ a, 8u);
-                    b += a ^ UINT32_C(0x6b206574); a = rotl32(a ^ b, 7u);
-                }
-                return uint64_t(a) | (uint64_t(b) << 32u);
-            }
+            case NMMP_READER_FETCH:
+                return fetchBlockCompute(seed, block);
+            case NMMP_READER_OPERAND:
+                return operandBlockCompute(seed, block);
             case NMMP_READER_WIDE: {
                 // 4-round 32-bit Feistel mix.
                 uint32_t l = uint32_t(seed ^ UINT64_C(0xa0761d6478bd642f)) + block;
@@ -193,21 +229,63 @@ private:
             }
         }
     }
-    uint64_t keyBlock(uint32_t pos, uint32_t domain) {
-        const unsigned cacheDomain = domain - NMMP_READER_FETCH;
-        const uint32_t block = pos >> 3;
-        const unsigned slot = block & (CACHE_SLOTS - 1);
-        const uint32_t tag = block >> 4;
-        const uint16_t bit = static_cast<uint16_t>(1u << slot);
-        if (!(cacheValid_[cacheDomain] & bit) || cacheTag_[cacheDomain][slot] != tag) {
+    __attribute__((noinline)) uint64_t fetchBlockMiss(uint32_t block, unsigned slot, uint32_t tag, uint64_t bit) {
+#if defined(NMMP_VM_READER_TEST)
+        ++cacheMisses_;
+#endif
+        const uint64_t val = fetchBlockCompute(seed_, block);
+        fetchCache_[slot] = val;
+        fetchTag_[slot] = tag;
+        fetchValid_ |= bit;
+        return val;
+    }
+    __attribute__((noinline)) uint64_t operandBlockMiss(uint32_t block, unsigned slot, uint32_t tag, uint64_t bit) {
+#if defined(NMMP_VM_READER_TEST)
+        ++cacheMisses_;
+#endif
+        const uint64_t val = operandBlockCompute(seed_, block);
+        opCache_[slot] = val;
+        opTag_[slot] = tag;
+        opValid_ |= bit;
+        return val;
+    }
+    inline uint64_t fetchKeyBlock(uint32_t pos) {
+        const uint32_t block = pos >> 3u;
+        const unsigned slot = block & (FETCH_SLOTS - 1u);
+        const uint32_t tag = block >> 6u;
+        const uint64_t bit = UINT64_C(1) << slot;
+        if (__builtin_expect(!(fetchValid_ & bit) || fetchTag_[slot] != tag, 0)) {
+            return fetchBlockMiss(block, slot, tag, bit);
+        }
+        return fetchCache_[slot];
+    }
+    inline uint64_t operandKeyBlock(uint32_t pos) {
+        const uint32_t block = pos >> 3u;
+        const unsigned slot = block & (OP_SLOTS - 1u);
+        const uint32_t tag = block >> 6u;
+        const uint64_t bit = UINT64_C(1) << slot;
+        if (__builtin_expect(!(opValid_ & bit) || opTag_[slot] != tag, 0)) {
+            return operandBlockMiss(block, slot, tag, bit);
+        }
+        return opCache_[slot];
+    }
+    __attribute__((noinline)) uint64_t keyBlock(uint32_t pos, uint32_t domain) {
+        if (domain == NMMP_READER_FETCH) return fetchKeyBlock(pos);
+        if (domain == NMMP_READER_OPERAND) return operandKeyBlock(pos);
+        const unsigned smallDomain = domain - NMMP_READER_WIDE;
+        const uint32_t block = pos >> 3u;
+        const unsigned slot = block & (SMALL_SLOTS - 1u);
+        const uint32_t tag = block >> 3u;
+        const uint8_t bit = static_cast<uint8_t>(1u << slot);
+        if (__builtin_expect(!(smallValid_[smallDomain] & bit) || smallTag_[smallDomain][slot] != tag, 0)) {
 #if defined(NMMP_VM_READER_TEST)
             ++cacheMisses_;
 #endif
-            cache_[cacheDomain][slot] = readerKeyBlock(seed_, domain, block);
-            cacheTag_[cacheDomain][slot] = tag;
-            cacheValid_[cacheDomain] |= bit;
+            smallCache_[smallDomain][slot] = readerKeyBlock(seed_, domain, block);
+            smallTag_[smallDomain][slot] = tag;
+            smallValid_[smallDomain] |= bit;
         }
-        return cache_[cacheDomain][slot];
+        return smallCache_[smallDomain][slot];
     }
     uint8_t decode(uint8_t byte, uint32_t pos, uint32_t domain) {
         if (!encoded_) return byte;
@@ -250,9 +328,15 @@ private:
     bool encoded_;
     const uint8_t *row_ = nullptr;
     uint64_t seed_ = 0;
-    uint16_t cacheValid_[CACHE_DOMAIN_COUNT] = {};
-    uint32_t cacheTag_[CACHE_DOMAIN_COUNT][CACHE_SLOTS];
-    uint64_t cache_[CACHE_DOMAIN_COUNT][CACHE_SLOTS];
+    uint64_t fetchValid_ = 0;
+    uint64_t opValid_ = 0;
+    uint8_t smallValid_[SMALL_DOMAIN_COUNT] = {};
+    uint32_t fetchTag_[FETCH_SLOTS];
+    uint32_t opTag_[OP_SLOTS];
+    uint32_t smallTag_[SMALL_DOMAIN_COUNT][SMALL_SLOTS];
+    uint64_t fetchCache_[FETCH_SLOTS];
+    uint64_t opCache_[OP_SLOTS];
+    uint64_t smallCache_[SMALL_DOMAIN_COUNT][SMALL_SLOTS];
 #if defined(NMMP_VM_READER_TEST)
     uint32_t cacheMisses_ = 0;
 #endif

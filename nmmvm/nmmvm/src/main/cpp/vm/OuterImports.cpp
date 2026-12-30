@@ -2,6 +2,7 @@
 #include "Arm64Syscall.h"
 #include <elf.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstring>
@@ -195,23 +196,63 @@ bool buildExecutableRanges(const Elf &elf, const NmmpLoadedModule *module,
 }
 
 const char *const names[] = {"open", "open64", "openat", "openat64", "mmap", "mprotect"};
-bool resolve(const Elf &libc, const char *name, const NmmpLoadedModule &module,
-        const NmmpImageSegment *segments, size_t count, uintptr_t &address) {
-    address = 0;
-    for (size_t i = 0; i < libc.symbols.sh_size / sizeof(Elf64_Sym); ++i) {
+static constexpr size_t kNameCount = sizeof(names) / sizeof(names[0]);
+
+// Resolve all watched libc symbols in a single pass over .dynsym.
+bool resolveAll(const Elf &libc, const NmmpLoadedModule &module,
+        const NmmpImageSegment *segments, size_t count,
+        uintptr_t addresses[kNameCount], bool needed[kNameCount]) {
+    for (size_t k = 0; k < kNameCount; ++k) addresses[k] = 0;
+    size_t wantedCount = 0;
+    for (size_t k = 0; k < kNameCount; ++k) if (needed[k]) ++wantedCount;
+    if (!wantedCount) return true;
+    // Pre-locate the "LIBC" verdef index once instead of walking verdef per symbol.
+    Elf64_Half libcVerNdx = 0;
+    if (libc.versions.sh_size) {
+        uint64_t offset = 0;
+        for (unsigned i = 0; i < 256; ++i) {
+            Elf64_Verdef v; Elf64_Verdaux a;
+            if (!libc.item(libc.definitions, offset, v) || v.vd_version != VER_DEF_CURRENT) break;
+            if (v.vd_aux && libc.item(libc.definitions, offset + v.vd_aux, a)) {
+                const char *vname = libc.string(a.vda_name);
+                if (vname && !std::strcmp(vname, "LIBC")) {
+                    libcVerNdx = v.vd_ndx;
+                    break;
+                }
+            }
+            if (!v.vd_next) break;
+            offset += v.vd_next;
+        }
+    }
+    if (libcVerNdx <= 1) return false;
+    const size_t symCount = libc.symbols.sh_size / sizeof(Elf64_Sym);
+    for (size_t i = 0; i < symCount; ++i) {
         Elf64_Sym symbol;
         if (!libc.item(libc.symbols, i * sizeof(symbol), symbol)) return false;
         const char *candidate = libc.string(symbol.st_name);
         if (!candidate) return false;
-        if (std::strcmp(candidate, name) || symbol.st_shndx == SHN_UNDEF) continue;
-        if (ELF64_ST_TYPE(symbol.st_info) != STT_FUNC
-                || (ELF64_ST_BIND(symbol.st_info) != STB_GLOBAL && ELF64_ST_BIND(symbol.st_info) != STB_WEAK)
-                || (symbol.st_other & 3) != STV_DEFAULT || !libc.libcVersion(i, true)
-                || symbol.st_value > UINTPTR_MAX - module.bias || address) return false;
-        address = module.bias + symbol.st_value;
-        if (!nmmpImageExecutable(segments, count, address)) return false;
+        if (symbol.st_shndx == SHN_UNDEF) continue;
+        // Quick first-char filter: all 6 names start with 'o' or 'm'.
+        if (candidate[0] != 'o' && candidate[0] != 'm') continue;
+        for (size_t k = 0; k < kNameCount; ++k) {
+            if (!needed[k] || std::strcmp(candidate, names[k])) continue;
+            Elf64_Half version = 0;
+            if (!libc.item(libc.versions, i * sizeof(version), version)
+                    || (version & 0x8000) || (version & 0x7fff) != libcVerNdx) return false;
+            if (ELF64_ST_TYPE(symbol.st_info) != STT_FUNC
+                    || (ELF64_ST_BIND(symbol.st_info) != STB_GLOBAL && ELF64_ST_BIND(symbol.st_info) != STB_WEAK)
+                    || (symbol.st_other & 3) != STV_DEFAULT
+                    || symbol.st_value > UINTPTR_MAX - module.bias || addresses[k]) return false;
+            const uintptr_t addr = module.bias + symbol.st_value;
+            if (!nmmpImageExecutable(segments, count, addr)) return false;
+            addresses[k] = addr;
+            break;
+        }
     }
-    return address != 0;
+    for (size_t k = 0; k < kNameCount; ++k) {
+        if (needed[k] && !addresses[k]) return false;
+    }
+    return true;
 }
 }
 
@@ -228,6 +269,7 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
             || !buildExecutableRanges(source, outer, outerRanges, &outerRangeCount)
             || !buildExecutableRanges(provider, libcModule, libcExecutable, &libcExecutableCount)) return false;
     size_t used = 0;
+    bool needed[kNameCount] = {};
     for (unsigned table = 0; table < 2; ++table) {
         const uint64_t address = table ? source.plt : source.rela;
         const uint64_t length = table ? source.pltsz : source.relasz;
@@ -252,7 +294,7 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
             const char *name = source.string(symbol.st_name);
             if (!name) return false;
             unsigned id = 0;
-            for (unsigned n = 0; n < sizeof(names) / sizeof(names[0]); ++n)
+            for (unsigned n = 0; n < kNameCount; ++n)
                 if (!std::strcmp(name, names[n])) id = n + 1;
             if (!id || symbol.st_shndx != SHN_UNDEF) continue;
             const uint32_t type = ELF64_R_TYPE(relocation.r_info);
@@ -273,13 +315,28 @@ bool nmmpBuildOuterImportBaseline(const uint8_t *image, size_t size, const NmmpL
             }
             if (!writable || (slot & 7) || slot > UINTPTR_MAX - sizeof(uintptr_t)) return false;
             for (size_t j = 0; j < used; ++j) if (slots[j].address == slot) return false;
-            uintptr_t expected;
-            if (!resolve(provider, name, *libcModule, libcExecutable, libcExecutableCount, expected)) return false;
-            slots[used++] = {slot, expected, id, 0};
+            needed[id - 1] = true;
+            slots[used++] = {slot, 0, id, 0};
         }
+    }
+    uintptr_t resolvedAddresses[kNameCount] = {};
+    if (!resolveAll(provider, *libcModule, libcExecutable, libcExecutableCount, resolvedAddresses, needed)) {
+        return false;
+    }
+    for (size_t j = 0; j < used; ++j) {
+        slots[j].expected = resolvedAddresses[slots[j].symbol_id - 1];
     }
     *count = used;
     return true;
+}
+
+void nmmpFreeSystemLibc(uint8_t *image, size_t size) {
+    if (!image || !size) return;
+#if defined(__aarch64__)
+    (void)nmmpRawMunmap(image, size);
+#else
+    munmap(image, size);
+#endif
 }
 
 bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t *size) {
@@ -312,14 +369,15 @@ bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t 
     struct stat before = {}, after = {};
     bool valid = nmmpRawFstat(fd, &before) == 0 && S_ISREG(before.st_mode) && before.st_size > 0
             && before.st_size <= NMMP_PRIVATE_MAX_IMAGE_BYTES;
-    uint8_t *bytes = valid ? static_cast<uint8_t *>(std::malloc(static_cast<size_t>(before.st_size))) : nullptr;
-    if (!bytes) valid = false;
-    size_t done = 0; unsigned interruptions = 0;
-    while (valid && done < static_cast<size_t>(before.st_size)) {
-        long n = nmmpRawPread64(fd, bytes + done, static_cast<size_t>(before.st_size) - done, done);
-        if (n == -EINTR && ++interruptions < 64) continue;
-        if (n <= 0) { valid = false; break; }
-        done += static_cast<size_t>(n);
+    const size_t fileSize = valid ? static_cast<size_t>(before.st_size) : 0;
+    uint8_t *bytes = nullptr;
+    if (valid) {
+        const long mapped = nmmpRawMmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (static_cast<unsigned long>(mapped) < static_cast<unsigned long>(-4095L)) {
+            bytes = reinterpret_cast<uint8_t *>(mapped);
+        } else {
+            valid = false;
+        }
     }
     valid = valid && nmmpRawFstat(fd, &after) == 0 && before.st_dev == after.st_dev && before.st_ino == after.st_ino
             && before.st_size == after.st_size && before.st_mtime == after.st_mtime && before.st_ctime == after.st_ctime;
@@ -330,20 +388,18 @@ bool nmmpReadSystemLibc(const NmmpLoadedModule *module, uint8_t **image, size_t 
     struct stat before, after;
     bool valid = !fstat(fd, &before) && S_ISREG(before.st_mode) && before.st_size > 0
             && before.st_size <= NMMP_PRIVATE_MAX_IMAGE_BYTES;
-    uint8_t *bytes = valid ? static_cast<uint8_t *>(std::malloc(static_cast<size_t>(before.st_size))) : nullptr;
-    if (!bytes) valid = false;
-    size_t done = 0; unsigned interruptions = 0;
-    while (valid && done < static_cast<size_t>(before.st_size)) {
-        ssize_t n = pread(fd, bytes + done, static_cast<size_t>(before.st_size) - done, done);
-        if (n < 0 && errno == EINTR && ++interruptions < 64) continue;
-        if (n <= 0) { valid = false; break; }
-        done += static_cast<size_t>(n);
+    const size_t fileSize = valid ? static_cast<size_t>(before.st_size) : 0;
+    uint8_t *bytes = nullptr;
+    if (valid) {
+        void *mapped = mmap(nullptr, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) bytes = static_cast<uint8_t *>(mapped);
+        else valid = false;
     }
     valid = valid && !fstat(fd, &after) && before.st_dev == after.st_dev && before.st_ino == after.st_ino
             && before.st_size == after.st_size && before.st_mtime == after.st_mtime && before.st_ctime == after.st_ctime;
     close(fd);
 #endif
-    if (!valid) { std::free(bytes); return false; }
-    *image = bytes; *size = done;
+    if (!valid) { nmmpFreeSystemLibc(bytes, fileSize); return false; }
+    *image = bytes; *size = fileSize;
     return true;
 }

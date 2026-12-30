@@ -47,8 +47,36 @@ static const char kSpacing[] = "            ";
 #endif
 
 
+namespace {
+struct BorrowedClassRef {
+    JNIEnv *env;
+    const JNIWrapper *wrapper;
+    jclass cls;
+    bool owned;
+    __attribute__((noinline)) void resolveFallback(const vmResolver *r, u4 idx) {
+        cls = r->dvmResolveClass(env, idx);
+        owned = (cls != nullptr);
+    }
+    __attribute__((noinline)) void releaseOwned() {
+        wrapper->DeleteLocalRef(env, cls);
+    }
+    inline BorrowedClassRef(JNIEnv *e, const JNIWrapper *w, const vmResolver *r, u4 idx)
+            : env(e), wrapper(w), cls(nullptr), owned(false) {
+        if (__builtin_expect(r->dvmResolveClassBorrowed != nullptr, 1)) {
+            cls = r->dvmResolveClassBorrowed(e, idx);
+        } else {
+            resolveFallback(r, idx);
+        }
+    }
+    inline ~BorrowedClassRef() {
+        if (__builtin_expect(owned, 0)) releaseOwned();
+    }
+    inline jclass get() const { return cls; }
+};
+}
+
 #define RINDEX(_idx, _width) ({ uint32_t index = (_idx); \
-    if (hasReader && (index >= regCap || (_width) > regCap - index)) { \
+    if (__builtin_expect(hasReader && (index >= regCap || (_width) > regCap - index), 0)) { \
         goto readerFailed; } \
     index; })
 #define GET_REGISTER_FLAGS(_idx)           ((u1)fp_flags[RINDEX(_idx, 1)])
@@ -56,11 +84,11 @@ static const char kSpacing[] = "            ";
 
 
 #define GET_REGISTER_AS_OBJECT(_idx) ({ uint32_t reg_src = RINDEX(_idx, 1); \
-    if (hasReader && !fp_flags[reg_src] && fp[reg_src] != 0) goto readerFailed; \
+    if (__builtin_expect(hasReader && !fp_flags[reg_src] && fp[reg_src] != 0, 0)) goto readerFailed; \
     (jobject)fp[reg_src]; })
 
 #define DELETE_LOCAL_REF_CHECKED(_checked_idx) do {             \
-    if (fp_flags[_checked_idx]) {                               \
+    if (__builtin_expect(fp_flags[_checked_idx] != 0, 0)) {     \
         wrapper->DeleteLocalRef(env, (jobject)fp[_checked_idx]);\
     }                                                           \
 } while (false)
@@ -152,7 +180,7 @@ static const char kSpacing[] = "            ";
     nmmpTakeDecodedWord(&word); })
 #else
 #define READ_CHECK(_expr) ({ u2 word = (_expr); \
-    if (reader.failed()) goto readerFailed; \
+    if (__builtin_expect(reader.failed(), 0)) goto readerFailed; \
     nmmpTakeDecodedWordValue(word); })
 #endif
 #define FETCH(_offset) READ_CHECK((_offset) == 0 ? reader.instruction(pc) : reader.operand(pc, (_offset)))
@@ -241,13 +269,13 @@ static const char kSpacing[] = "            ";
 #else
 # define FINISH(_offset) {                                                  \
         const int64_t nextPc = int64_t(pc) + int64_t(_offset);              \
-        if (!reader.fetchAt(nextPc, &inst)) goto readerFailed;              \
+        if (__builtin_expect(!reader.fetchAt(nextPc, &inst), 0)) goto readerFailed; \
         pc = uint32_t(nextPc);                                              \
         DISPATCH_OP(INST_INST(inst));                                       \
     }
 # define FINISH_INVOKE(_offset, _retCh) {                                   \
         const int64_t nextPc = int64_t(pc) + int64_t(_offset);              \
-        if (!reader.fetchAt(nextPc, &inst)) goto readerFailed;              \
+        if (__builtin_expect(!reader.fetchAt(nextPc, &inst), 0)) goto readerFailed; \
         pc = uint32_t(nextPc);                                              \
         if ((_retCh) == 'L' && retval.l != NULL                             \
                 && INST_INST(inst) != OP_MOVE_RESULT_OBJECT) {              \
@@ -718,7 +746,7 @@ static const char kSpacing[] = "            ";
             GET_REGISTER_DOUBLE(vdst) _op GET_REGISTER_DOUBLE(vsrc1));      \
         FINISH(1);
 
-#define HANDLE_OP_AGET(_opcode, _opname, _setreg)                           \
+#define HANDLE_OP_AGET_CHECKED(_opcode, _opname, _setreg)                   \
     HANDLE_OPCODE(_opcode /*vAA, vBB, vCC*/)                                \
     {                                                                       \
         jarray arrayObj;                                                    \
@@ -729,18 +757,23 @@ static const char kSpacing[] = "            ";
         vsrc2 = arrayInfo >> 8;      /* index */                            \
         ILOGV("|aget%s v%d,v%d,v%d", (_opname), vdst, vsrc1, vsrc2);        \
         arrayObj = (jarray) GET_REGISTER_AS_OBJECT(vsrc1);                  \
-        if (arrayObj == NULL) {                                             \
+        if (__builtin_expect(arrayObj == NULL, 0)) {                        \
             dvmThrowNullPointerException(env,NULL);                         \
             GOTO_exceptionThrown();                                         \
         }                                                                   \
         u4 idx = GET_REGISTER(vsrc2);                                       \
         _setreg;                                                            \
-        if (wrapper->ExceptionCheck(env)) {                                 \
-            GOTO_exceptionThrown();                                         \
-        }                                                                   \
         ILOGV("+ AGET[%d]=%#x", GET_REGISTER(vsrc2), GET_REGISTER(vdst));   \
     }                                                                       \
     FINISH(2);
+
+#define HANDLE_OP_AGET(_opcode, _opname, _setreg)                           \
+    HANDLE_OP_AGET_CHECKED(_opcode, _opname, {                              \
+        _setreg;                                                            \
+        if (__builtin_expect(wrapper->ExceptionCheck(env) != 0, 0)) {       \
+            GOTO_exceptionThrown();                                         \
+        }                                                                   \
+    })
 
 #define HANDLE_OP_APUT(_opcode, _opname, _setarray)                         \
     HANDLE_OPCODE(_opcode /*vAA, vBB, vCC*/)                                \
@@ -914,11 +947,16 @@ FINISH(2);
     char returnCh = methodToCall->shorty[0];                                   \
                                                                                \
     const char *paramTypes = methodToCall->shorty + 1;                         \
-    unsigned expectedWords = 0; \
-    for (const char *type = paramTypes; *type; ++type) \
-        expectedWords += (*type == 'J' || *type == 'D') ? 2 : 1; \
-    if (expectedWords != (methodCallRange ? vsrc1 : vsrc1 >> 4)) goto readerFailed; \
-    if (hasReader && methodCallRange && (uint64_t(vdst) + expectedWords > regCap)) goto readerFailed; \
+    unsigned expectedWords;                                                    \
+    if (__builtin_expect((methodToCall->flags & VM_METHOD_FLAG_VALID) != 0, 1)) { \
+        expectedWords = methodToCall->argWords;                                \
+    } else {                                                                   \
+        expectedWords = 0;                                                     \
+        for (const char *type = paramTypes; *type; ++type)                     \
+            expectedWords += (*type == 'J' || *type == 'D') ? 2 : 1;           \
+    }                                                                          \
+    if (__builtin_expect(expectedWords != (methodCallRange ? vsrc1 : vsrc1 >> 4), 0)) goto readerFailed; \
+    if (__builtin_expect(hasReader && methodCallRange && (uint64_t(vdst) + expectedWords > regCap), 0)) goto readerFailed; \
                                                                                \
     /*                                                                         \
      * Copy args.  This may corrupt vsrc1/vdst.                                \
@@ -986,11 +1024,16 @@ FINISH(2);
     char returnCh = methodToCall->shorty[0];                                   \
                                                                                \
     const char *paramTypes = methodToCall->shorty + 1;                         \
-    unsigned expectedWords = 1; \
-    for (const char *type = paramTypes; *type; ++type) \
-        expectedWords += (*type == 'J' || *type == 'D') ? 2 : 1; \
-    if (expectedWords != (methodCallRange ? vsrc1 : vsrc1 >> 4)) goto readerFailed; \
-    if (hasReader && methodCallRange && (uint64_t(vdst) + expectedWords > regCap)) goto readerFailed; \
+    unsigned expectedWords;                                                    \
+    if (__builtin_expect((methodToCall->flags & VM_METHOD_FLAG_VALID) != 0, 1)) { \
+        expectedWords = methodToCall->argWords;                                \
+    } else {                                                                   \
+        expectedWords = 1;                                                     \
+        for (const char *type = paramTypes; *type; ++type)                     \
+            expectedWords += (*type == 'J' || *type == 'D') ? 2 : 1;           \
+    }                                                                          \
+    if (__builtin_expect(expectedWords != (methodCallRange ? vsrc1 : vsrc1 >> 4), 0)) goto readerFailed; \
+    if (__builtin_expect(hasReader && methodCallRange && (uint64_t(vdst) + expectedWords > regCap), 0)) goto readerFailed; \
                                                                                \
     /*                                                                         \
      * Copy args.  This may corrupt vsrc1/vdst.                                \
@@ -1550,7 +1593,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
 
         obj = GET_REGISTER_AS_OBJECT(vsrc1);
         if (obj != NULL) {
-            ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, ref));
+            BorrowedClassRef clazz(env, wrapper, dvmResolver, ref);
             if (clazz.get() == NULL) {
                 GOTO_exceptionThrown();
             }
@@ -1579,7 +1622,7 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
         if (obj == NULL) {
             SET_REGISTER(vdst, 0);
         } else {
-            ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, ref));
+            BorrowedClassRef clazz(env, wrapper, dvmResolver, ref);
             if (clazz.get() == NULL) {
                 GOTO_exceptionThrown();
             }
@@ -1619,16 +1662,19 @@ jvalue vmInterpretReader(JNIEnv *env, const vmCode *code,
         vdst = INST_AA(inst);
         ref = FETCH(1);
         ILOGV("|new-instance v%d,class@0x%04x", vdst, ref);
-        ScopedLocalRef<jclass> clazz(env,
-                                     dvmResolver->dvmResolveClass(env, ref));
+        BorrowedClassRef clazz(env, wrapper, dvmResolver, ref);
         if (clazz.get() == NULL) {
             GOTO_exceptionThrown();
         }
         // Android 6.0+ (incl. 8.x) ART forbids in-place String.<init> after AllocObject(String).
         // Allocate a unique Object sentinel so String.<init> in invokeDirect can safely replace
         // this register (and any move-object aliases) with NewObjectA (routed to StringFactory).
-        if (gVm.clsString != NULL && gVm.clsObject != NULL
-                && wrapper->IsSameObject(env, clazz.get(), gVm.clsString)) {
+        const int isStringHint = dvmResolver->dvmIsStringClass
+                ? dvmResolver->dvmIsStringClass(env, ref) : -1;
+        const bool isStringClass = isStringHint >= 0
+                ? (isStringHint != 0)
+                : (gVm.clsString != NULL && wrapper->IsSameObject(env, clazz.get(), gVm.clsString));
+        if (__builtin_expect(isStringClass && gVm.clsObject != NULL, 0)) {
             newObj = wrapper->AllocObject(env, gVm.clsObject);
         } else {
             newObj = wrapper->AllocObject(env, clazz.get());
@@ -2052,37 +2098,37 @@ HANDLE_OP_AGET(OP_AGET_WIDE, "-wide", {
     OP_END
 
 /* File: c/OP_AGET_BOOLEAN.cpp */
-HANDLE_OP_AGET(OP_AGET_BOOLEAN, "-boolean", {
+HANDLE_OP_AGET_CHECKED(OP_AGET_BOOLEAN, "-boolean", {
     jboolean val = 0;
     wrapper->GetBooleanArrayRegion(env, (jbooleanArray) arrayObj, idx, 1, &val);
-    if (wrapper->ExceptionCheck(env)) GOTO_exceptionThrown();
+    if (__builtin_expect(wrapper->ExceptionCheck(env) != 0, 0)) GOTO_exceptionThrown();
     SET_REGISTER(vdst, val);
 })
     OP_END
 
 /* File: c/OP_AGET_BYTE.cpp */
-HANDLE_OP_AGET(OP_AGET_BYTE, "-byte", {
+HANDLE_OP_AGET_CHECKED(OP_AGET_BYTE, "-byte", {
     jbyte val = 0;
     wrapper->GetByteArrayRegion(env, (jbyteArray) arrayObj, idx, 1, &val);
-    if (wrapper->ExceptionCheck(env)) GOTO_exceptionThrown();
+    if (__builtin_expect(wrapper->ExceptionCheck(env) != 0, 0)) GOTO_exceptionThrown();
     SET_REGISTER(vdst, val);
 })
     OP_END
 
 /* File: c/OP_AGET_CHAR.cpp */
-HANDLE_OP_AGET(OP_AGET_CHAR, "-char", {
+HANDLE_OP_AGET_CHECKED(OP_AGET_CHAR, "-char", {
     jchar val = 0;
     wrapper->GetCharArrayRegion(env, (jcharArray) arrayObj, idx, 1, &val);
-    if (wrapper->ExceptionCheck(env)) GOTO_exceptionThrown();
+    if (__builtin_expect(wrapper->ExceptionCheck(env) != 0, 0)) GOTO_exceptionThrown();
     SET_REGISTER(vdst, val);
 })
     OP_END
 
 /* File: c/OP_AGET_SHORT.cpp */
-HANDLE_OP_AGET(OP_AGET_SHORT, "-short", {
+HANDLE_OP_AGET_CHECKED(OP_AGET_SHORT, "-short", {
     jshort val = 0;
     wrapper->GetShortArrayRegion(env, (jshortArray) arrayObj, idx, 1, &val);
-    if (wrapper->ExceptionCheck(env)) GOTO_exceptionThrown();
+    if (__builtin_expect(wrapper->ExceptionCheck(env) != 0, 0)) GOTO_exceptionThrown();
     SET_REGISTER(vdst, val);
 })
     OP_END
@@ -3039,7 +3085,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         if (field == NULL) {
             GOTO_exceptionThrown();
         }
-        ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, field->classIdx));
+        BorrowedClassRef clazz(env, wrapper, dvmResolver, field->classIdx);
         if (clazz.get() == NULL) {
             GOTO_exceptionThrown();
         }
@@ -3071,7 +3117,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         if (field == NULL) {
             GOTO_exceptionThrown();
         }
-        ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, field->classIdx));
+        BorrowedClassRef clazz(env, wrapper, dvmResolver, field->classIdx);
         if (clazz.get() == NULL) {
             GOTO_exceptionThrown();
         }
@@ -3155,7 +3201,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         }
         INVOKE_METHOD(
                 {
-                    ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, methodToCall->classIdx));
+                    BorrowedClassRef clazz(env, wrapper, dvmResolver, methodToCall->classIdx);
                     if (clazz.get() == NULL) {
                         if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
                     } else switch (returnCh) {
@@ -3235,7 +3281,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         }
         INVOKE_METHOD(
                 {
-                    ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, methodToCall->classIdx));
+                    BorrowedClassRef clazz(env, wrapper, dvmResolver, methodToCall->classIdx);
                     if (clazz.get() == NULL) {
                         if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
                     } else switch (returnCh) {
@@ -3248,10 +3294,12 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
                         case 'J': retval.j = wrapper->CallNonvirtualLongMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
                         case 'D': retval.d = wrapper->CallNonvirtualDoubleMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
                         case 'L': retval.l = wrapper->CallNonvirtualObjectMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1); break;
-                        case 'V':
-                            if (gVm.clsString != NULL
-                                    && wrapper->IsSameObject(env, clazz.get(), gVm.clsString)
-                                    && !wrapper->IsInstanceOf(env, thisPtr, gVm.clsString)) {
+                        case 'V': {
+                            const bool isStringTarget = __builtin_expect((methodToCall->flags & VM_METHOD_FLAG_VALID) != 0, 1)
+                                    ? ((methodToCall->flags & VM_METHOD_FLAG_STRING_CLASS) != 0)
+                                    : (gVm.clsString != NULL && wrapper->IsSameObject(env, clazz.get(), gVm.clsString));
+                            if (__builtin_expect(isStringTarget && gVm.clsString != NULL
+                                    && !wrapper->IsInstanceOf(env, thisPtr, gVm.clsString), 0)) {
                                 jobject strObj = wrapper->NewObjectA(env, clazz.get(), methodToCall->methodId, args + 1);
                                 if (strObj != NULL && !wrapper->ExceptionCheck(env)) {
                                     const u4 thisReg = methodCallRange ? vdst : (vdst & 0x0f);
@@ -3280,6 +3328,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
                                 wrapper->CallNonvirtualVoidMethodA(env, thisPtr, clazz.get(), methodToCall->methodId, args + 1);
                             }
                             break;
+                        }
                         default:;
                     }
                 });
@@ -3297,7 +3346,7 @@ HANDLE_OP_SHX_INT_LIT8(OP_USHR_INT_LIT8, "ushr", (u4), >>)
         }
         INVOKE_STATIC_METHOD(
                 {
-                    ScopedLocalRef<jclass> clazz(env, dvmResolver->dvmResolveClass(env, methodToCall->classIdx));
+                    BorrowedClassRef clazz(env, wrapper, dvmResolver, methodToCall->classIdx);
                     if (clazz.get() == NULL) {
                         if (!wrapper->ExceptionCheck(env)) dvmThrowInternalError(env, NULL);
                     } else switch (returnCh) {
